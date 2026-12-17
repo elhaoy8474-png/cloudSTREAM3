@@ -383,7 +383,7 @@ private fun DownloadsHeader(
     ) {
         IconButton(onClick = onBack) {
             Icon(
-                imageVector = Icons.Rounded.ArrowBack,
+                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                 contentDescription = stringResource(R.string.back),
             )
         }
