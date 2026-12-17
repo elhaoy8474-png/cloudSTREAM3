@@ -53,6 +53,9 @@ android {
             // stays OFF (CloudStream itself ships the same way).
             isMinifyEnabled = false
             isShrinkResources = false
+            // Test builds install next to the real app instead of replacing it.
+            applicationIdSuffix = ".dev"
+            versionNameSuffix = "-dev"
             if (releaseKeystore != null) {
                 signingConfig = signingConfigs.getByName("release")
             }
