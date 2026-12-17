@@ -128,6 +128,10 @@ tasks.withType<KotlinJvmCompile> {
 // this classpath, where okhttp3.internal.Util no longer exists.
 configurations.matching { it.name.contains("UnitTestRuntimeClasspath") }.configureEach {
     resolutionStrategy.force("com.squareup.okhttp3:okhttp:4.12.0")
+    // Robolectric runs on the JVM, and the Android conscrypt AAR only carries Android
+    // .so files, so its JNI load throws UnsatisfiedLinkError there. The OpenJDK build of
+    // conscrypt (added below) has the JVM natives instead.
+    exclude(group = "org.conscrypt", module = "conscrypt-android")
 }
 
 dependencies {
@@ -136,6 +140,8 @@ dependencies {
     testImplementation(libs.ax.compose.ui.test.junit4)
     debugImplementation(libs.ax.compose.ui.test.manifest)
     testImplementation(libs.ax.okhttp.mockwebserver4)
+    // JVM natives for conscrypt; the app ships the Android build (see the exclude above).
+    testImplementation(libs.conscrypt.openjdk.uber)
 
     coreLibraryDesugaring(libs.desugar.jdk.libs.nio) // NIO flavour needed by NewPipeExtractor
 
