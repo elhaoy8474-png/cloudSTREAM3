@@ -99,6 +99,12 @@ object DownloadStore {
         /** Size of every piece but the last, and the total the layout was built for. */
         val directPieceSize: Long = 0,
         val directTotal: Long = 0,
+        /**
+         * True when the host ignored a Range request and this file had to start
+         * again from zero. The screen shows it so a download that jumps back to
+         * 0% does not look stuck. Cleared once the file completes.
+         */
+        val restartedFromZero: Boolean = false,
         val error: String? = null,
         val createdAt: Long = 0,
     ) {

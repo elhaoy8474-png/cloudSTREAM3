@@ -639,7 +639,12 @@ private fun itemStatusLine(download: Download): String {
         DownloadStore.STATE_DOWNLOADING -> {
             val fraction = download.progressFraction
             val percent = if (fraction >= 0f) (fraction * 100).toInt() else 0
-            val base = stringResource(R.string.download_downloading, percent)
+            val base = stringResource(R.string.download_downloading, percent) +
+                if (download.restartedFromZero) {
+                    "  •  " + stringResource(R.string.download_restarted_from_zero)
+                } else {
+                    ""
+                }
             val rate = download.bytesPerSecond
             if (rate <= 0L) {
                 base
@@ -656,6 +661,19 @@ private fun itemStatusLine(download: Download): String {
         }
         DownloadStore.STATE_PAUSED -> stringResource(R.string.download_paused)
         DownloadStore.STATE_QUEUED -> stringResource(R.string.download_queued)
-        else -> resolveDownloadErrorLabel(download.error, stringResource(R.string.download_failed))
+        else -> if (isExpiredLinkError(download.error)) {
+            stringResource(R.string.download_link_expired)
+        } else {
+            resolveDownloadErrorLabel(download.error, stringResource(R.string.download_failed))
+        }
     }
+}
+
+/**
+ * A 401, 403 or 410 on a stored link almost always means the host's signed URL
+ * expired: the file cannot continue until the episode is added again.
+ */
+internal fun isExpiredLinkError(error: String?): Boolean {
+    val text = error ?: return false
+    return Regex("""HTTP\s*(401|403|410)\b""").containsMatchIn(text)
 }

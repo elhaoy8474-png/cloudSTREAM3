@@ -383,6 +383,8 @@
     <string name="download_speed">%1$s/ث</string>
     <string name="download_eta">باقي %1$s</string>
     <string name="download_done">تم التنزيل</string>
+    <string name="download_restarted_from_zero">السيرفر لا يدعم الاستكمال، جارٍ البدء من جديد</string>
+    <string name="download_link_expired">انتهت صلاحية الرابط، أضفه من جديد</string>
     <string name="downloads_empty_title">لا توجد تنزيلات بعد</string>
     <string name="downloads_empty_hint">نزّل الحلقات والأفلام لمشاهدتها دون اتصال.</string>
     <string name="downloads_delete_all">حذف كل التنزيلات</string>

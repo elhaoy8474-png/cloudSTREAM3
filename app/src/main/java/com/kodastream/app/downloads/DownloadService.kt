@@ -320,6 +320,10 @@ class DownloadService : Service() {
                 .filter { it.state == DownloadStore.STATE_DOWNLOADING && it.id !in active }
                 .forEach { DownloadStore.updateState(this, it.id, DownloadStore.STATE_QUEUED) }
 
+            // Keep one resume job pending while there is work, so a reboot or a
+            // process kill the system does not recover still ends up here.
+            DownloadResume.sync(this, hasUnfinishedDownloads(DownloadStore.current(this)))
+
             val wifiOnly = AppPrefs.downloadWifiOnly(this)
             val max = AppPrefs.downloadMaxConcurrent(this)
             val onWifi = isOnWifi()
@@ -427,6 +431,7 @@ class DownloadService : Service() {
                 }
                 Log.d(TAG, "runDownload(): completed successfully id=$id")
                 DownloadStore.updateState(this, id, DownloadStore.STATE_DONE)
+                DownloadStore.update(this, id) { d -> d.copy(restartedFromZero = false) }
                 updateNotification()
                 return
             } catch (e: CancellationException) {
@@ -586,6 +591,7 @@ class DownloadService : Service() {
                 uri = DownloadLocations.ensureTarget(this, record, fresh = true)
                     ?: throw IOException("Cannot create the target file")
                 startOffset = 0L
+                DownloadStore.update(this, id) { d -> d.copy(restartedFromZero = true) }
             }
 
             val contentLength = response.body?.contentLength() ?: -1L
@@ -880,7 +886,7 @@ class DownloadService : Service() {
 
     /** Where the pieces of a multi-connection direct download wait for their turn. */
     private fun directTempDir(id: String): File =
-        File(File(cacheDir, "direct_parts"), id.hashCode().toString())
+        File(File(filesDir, "direct_parts"), id.hashCode().toString())
 
     /**
      * One byte with a Range header: 206 plus a Content-Range total means the
@@ -1097,7 +1103,7 @@ class DownloadService : Service() {
 
     /** Where parallel segments wait before they are appended in order. */
     private fun segmentTempDir(id: String): File =
-        File(File(cacheDir, "hls_segments"), id.hashCode().toString())
+        File(File(filesDir, "hls_segments"), id.hashCode().toString())
 
     /**
      * A client for the segment pool: same connection pool, interceptors and
