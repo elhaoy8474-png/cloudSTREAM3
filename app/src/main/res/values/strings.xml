@@ -1185,7 +1185,6 @@
     <string name="download_max_concurrent_summary">Higher values (like 3) may trigger server IP bans (HTTP 502) on some providers. Keep at 2 for safety.</string>
     <string name="fetching_season_links">Fetching links, please wait…</string>
     <string name="download_waiting_wifi">Waiting for Wi-Fi</string>
-    <string name="downloads_resume_all">Resume All</string>
     <string name="downloads_summary">%1$d files · %2$s</string>
     <string name="downloads_open_screen">All downloads</string>
     <string name="downloads_tab_active">Active (%1$d)</string>

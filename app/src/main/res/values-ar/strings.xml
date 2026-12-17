@@ -1077,7 +1077,6 @@
     <string name="download_max_concurrent_summary">قد تؤدي القيم الأعلى (مثل 3) إلى حظر عنوان IP من قِبل الخادم (HTTP 502) في بعض المزودات. يُفضل إبقاؤها على 2 للأمان.</string>
     <string name="fetching_season_links">جارٍ جلب الروابط، يرجى الانتظار…</string>
     <string name="download_waiting_wifi">في انتظار الواي فاي</string>
-    <string name="downloads_resume_all">استئناف الكل</string>
     <string name="downloads_summary">%1$d ملف · %2$s</string>
     <string name="downloads_open_screen">كل التنزيلات</string>
     <string name="downloads_tab_active">نشط (%1$d)</string>
