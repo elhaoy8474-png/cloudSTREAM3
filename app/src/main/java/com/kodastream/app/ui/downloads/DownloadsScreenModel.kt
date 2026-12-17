@@ -1,5 +1,6 @@
 package com.kodastream.app.ui.downloads
 
+import androidx.compose.runtime.Immutable
 import com.kodastream.app.data.DownloadStore
 import java.util.Locale
 
@@ -13,6 +14,7 @@ internal enum class DownloadAction { PAUSE, RESUME, RETRY, CANCEL }
  * One card on the screen: a series' episodes under one title, or a single
  * movie on its own.
  */
+@Immutable
 internal data class DownloadGroup(
     val key: String,
     val title: String,

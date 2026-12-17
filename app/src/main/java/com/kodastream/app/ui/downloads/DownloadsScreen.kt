@@ -62,20 +62,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.kodastream.app.R
 import com.kodastream.app.data.DetailsArgs
@@ -504,6 +508,11 @@ private fun SeriesCard(
     onResumeAll: () -> Unit,
 ) {
     val context = LocalContext.current
+    val barOrigin = if (LocalLayoutDirection.current == LayoutDirection.Rtl) {
+        TransformOrigin(1f, 0.5f)
+    } else {
+        TransformOrigin(0f, 0.5f)
+    }
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -570,15 +579,21 @@ private fun SeriesCard(
                             .clip(CircleShape)
                             .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                     ) {
-                        val fill by animateFloatAsState(
+                        val fill = animateFloatAsState(
                             targetValue = group.progress.coerceIn(0f, 1f),
                             animationSpec = tween(600),
                             label = "groupBar",
                         )
+                        // Scale the layer instead of re-measuring the bar: the animation
+                        // then costs a redraw, not a layout pass per frame.
                         Box(
                             Modifier
-                                .fillMaxWidth(fill)
+                                .fillMaxWidth()
                                 .height(6.dp)
+                                .graphicsLayer {
+                                    scaleX = fill.value
+                                    transformOrigin = barOrigin
+                                }
                                 .clip(CircleShape)
                                 .background(if (complete) SuccessGreen else MaterialTheme.colorScheme.secondary),
                         )
@@ -710,27 +725,30 @@ private fun ProgressRing(
     size: Dp = 74.dp,
     accent: Color = MaterialTheme.colorScheme.secondary,
 ) {
-    val animated by animateFloatAsState(
+    val animated = animateFloatAsState(
         targetValue = progress.coerceIn(0f, 1f),
         animationSpec = tween(600),
         label = "ringFill",
     )
     val track = MaterialTheme.colorScheme.surfaceContainerHighest
+    val hasFill = progress > 0f
+    // The halo is a radial gradient drawn inside the ring's own canvas, never a blur:
+    // one extra draw call, no offscreen pass, and it does not get dearer per card.
+    val glow = remember(accent) {
+        Brush.radialGradient(listOf(accent.copy(alpha = 0.22f), Color.Transparent))
+    }
+    val fill = remember(accent) {
+        Brush.sweepGradient(listOf(accent, accent.copy(alpha = 0.55f), accent))
+    }
+    val stroke = with(LocalDensity.current) { 6.dp.toPx() }
+    val strokeStyle = remember(stroke) { Stroke(width = stroke, cap = StrokeCap.Round) }
     Box(contentAlignment = Alignment.Center, modifier = Modifier.size(size)) {
-        if (animated > 0f) {
-            Box(
-                Modifier
-                    .size(size)
-                    .background(
-                        Brush.radialGradient(listOf(accent.copy(alpha = 0.22f), Color.Transparent)),
-                        CircleShape,
-                    ),
-            )
-        }
         Canvas(Modifier.fillMaxSize()) {
-            val stroke = 6.dp.toPx()
             val inset = stroke / 2f
             val arcSize = Size(this.size.width - stroke, this.size.height - stroke)
+            if (hasFill) {
+                drawCircle(brush = glow)
+            }
             drawArc(
                 color = track,
                 startAngle = 0f,
@@ -738,17 +756,19 @@ private fun ProgressRing(
                 useCenter = false,
                 topLeft = Offset(inset, inset),
                 size = arcSize,
-                style = Stroke(width = stroke, cap = StrokeCap.Round),
+                style = strokeStyle,
             )
-            if (animated > 0f) {
+            // Read in the draw phase, so the arc animates without recomposing the card.
+            val sweep = 360f * animated.value
+            if (sweep > 0f) {
                 drawArc(
-                    brush = Brush.sweepGradient(listOf(accent, accent.copy(alpha = 0.55f), accent)),
+                    brush = fill,
                     startAngle = -90f,
-                    sweepAngle = 360f * animated,
+                    sweepAngle = sweep,
                     useCenter = false,
                     topLeft = Offset(inset, inset),
                     size = arcSize,
-                    style = Stroke(width = stroke, cap = StrokeCap.Round),
+                    style = strokeStyle,
                 )
             }
         }
@@ -772,6 +792,11 @@ private fun EpisodeRow(
 ) {
     val badge = seasonEpisodeLabel(download.season, download.episode)
     val failed = download.state == DownloadStore.STATE_FAILED
+    val barOrigin = if (LocalLayoutDirection.current == LayoutDirection.Rtl) {
+        TransformOrigin(1f, 0.5f)
+    } else {
+        TransformOrigin(0f, 0.5f)
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -858,7 +883,7 @@ private fun EpisodeRow(
         }
         val fraction = download.progressFraction
         if (download.state == DownloadStore.STATE_DOWNLOADING || download.state == DownloadStore.STATE_PAUSED) {
-            val animated by animateFloatAsState(
+            val animated = animateFloatAsState(
                 targetValue = fraction.coerceIn(0f, 1f),
                 animationSpec = tween(400),
                 label = "rowFill",
@@ -871,15 +896,17 @@ private fun EpisodeRow(
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.surfaceContainerHighest),
             ) {
-                if (fraction >= 0f) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth(animated)
-                            .height(3.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.secondary),
-                    )
-                }
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .graphicsLayer {
+                            scaleX = animated.value
+                            transformOrigin = barOrigin
+                        }
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.secondary),
+                )
             }
         }
     }
@@ -910,13 +937,18 @@ private fun RoundIcon(
 private fun Modifier.pressable(onClick: () -> Unit): Modifier {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
+    val scale = animateFloatAsState(
         targetValue = if (pressed) 0.97f else 1f,
         animationSpec = tween(120),
         label = "pressScale",
     )
+    // The animated value is read inside the layer block, so a press redraws the
+    // node instead of recomposing the card or row it sits in.
     return this
-        .scale(scale)
+        .graphicsLayer {
+            scaleX = scale.value
+            scaleY = scale.value
+        }
         .clickable(interactionSource = interaction, indication = null, onClick = onClick)
 }
 
