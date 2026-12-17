@@ -378,6 +378,8 @@
     <string name="download_paused">متوقف مؤقتًا</string>
     <string name="download_queued">في قائمة الانتظار</string>
     <string name="download_downloading">جارٍ التنزيل %d%%</string>
+    <string name="download_speed">%1$s/ث</string>
+    <string name="download_eta">باقي %1$s</string>
     <string name="download_done">تم التنزيل</string>
     <string name="downloads_empty_title">لا توجد تنزيلات بعد</string>
     <string name="downloads_empty_hint">نزّل الحلقات والأفلام لمشاهدتها دون اتصال.</string>

@@ -64,6 +64,9 @@ class DownloadService : Service() {
         private const val CHANNEL_ID = "downloads"
         private const val NOTIFICATION_ID = 10
 
+        /** Progress ticks are frequent; the notification only needs a few per minute. */
+        private const val NOTIFICATION_MIN_INTERVAL_MS = 2_000L
+
         const val ACTION_START = "com.kodastream.app.downloads.START"
         const val ACTION_PAUSE = "com.kodastream.app.downloads.PAUSE"
         const val ACTION_RESUME = "com.kodastream.app.downloads.RESUME"
@@ -90,6 +93,7 @@ class DownloadService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val active = HashMap<String, Job>()
     private lateinit var notifications: NotificationManager
+    private var lastNotificationAt = 0L
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallbackRegistered = false
 
@@ -555,7 +559,9 @@ class DownloadService : Service() {
 
             val input = response.body?.byteStream() ?: throw IOException("Empty body")
             var received = startOffset
-            var lastPublish = 0L
+            var lastPublish = System.currentTimeMillis()
+            var lastPublishBytes = startOffset
+            var rate = 0L
             try {
                 DownloadLocations.openOutput(this, uri, append = startOffset > 0).use { output ->
                     val buffer = ByteArray(512 * 1024)
@@ -567,9 +573,17 @@ class DownloadService : Service() {
                         received += read
                         val now = System.currentTimeMillis()
                         if (now - lastPublish > 900) {
+                            // The rate is measured from the bytes this loop
+                            // already counts, so no extra polling is needed.
+                            rate = smoothedBytesPerSecond(
+                                previous = rate,
+                                deltaBytes = received - lastPublishBytes,
+                                elapsedMs = now - lastPublish,
+                            )
                             lastPublish = now
-                            DownloadStore.updateProgress(this, id, received, total)
-                            updateNotification()
+                            lastPublishBytes = received
+                            DownloadStore.updateProgress(this, id, received, total, bytesPerSecond = rate)
+                            notifyProgress()
                         }
                     }
                     output.flush()
@@ -641,27 +655,76 @@ class DownloadService : Service() {
 
         DownloadStore.update(this, id) { d -> d.copy(fileUri = uri, hlsTotal = segments.size) }
 
-        var index = if (record.hlsSegment > 0) record.hlsSegment else 0
-        var receivedBytes = record.receivedBytes
-        DownloadLocations.openOutput(this, uri, append = resume).use { output ->
-            if (initUrl != null && !record.hlsInitWritten && record.hlsSegment == 0) {
+        // The segment index on its own is not a safe resume point: the process
+        // can die after a segment's bytes reached the file but before the index
+        // was saved, and resuming from the stale index would append that segment
+        // a second time. The saved offset is the file length that belongs to the
+        // index, so a resume cuts everything past it and fetches that segment
+        // again instead of duplicating it.
+        val plan = if (resume) {
+            planHlsResume(
+                committedSegment = record.hlsSegment,
+                committedOffset = record.hlsSegmentOffset,
+                actualLength = DownloadLocations.fileLength(this, uri),
+            )
+        } else {
+            HlsResumePlan(startIndex = 0, truncateTo = 0L, rewriteInit = false)
+        }
+        var index = plan.startIndex
+        var receivedBytes = plan.truncateTo
+        var initDone = record.hlsInitWritten && !plan.rewriteInit && plan.truncateTo > 0L
+        if (resume) {
+            if (DownloadLocations.fileLength(this, uri) != plan.truncateTo) {
+                DownloadLocations.truncate(this, uri, plan.truncateTo)
+            }
+            DownloadStore.update(this, id) { d ->
+                d.copy(
+                    receivedBytes = plan.truncateTo,
+                    hlsSegment = plan.startIndex,
+                    hlsInitWritten = initDone,
+                    bytesPerSecond = 0L,
+                )
+            }
+            DownloadStore.flush(this)
+        }
+
+        var rate = 0L
+        DownloadLocations.openOutput(this, uri, append = plan.truncateTo > 0L).use { output ->
+            if (initUrl != null && !initDone && index == 0) {
                 checkAlive(job)
                 val initBytes = fetchBytes(initUrl, record)
                 output.write(initBytes)
                 output.flush()
                 receivedBytes += initBytes.size
+                initDone = true
                 DownloadStore.updateProgress(
                     context = this,
                     id = id,
                     bytes = receivedBytes,
                     total = 0L,
+                    hlsSegment = 0,
                     hlsInitWritten = true,
+                    hlsSegmentOffset = receivedBytes,
                 )
+                DownloadStore.flush(this)
             }
 
             while (index < segments.size) {
                 checkAlive(job)
+                // Commit "this many segments, this many bytes" to disk BEFORE the
+                // bytes go in, so a kill mid-segment leaves a resume point the
+                // file can always be cut back to.
+                DownloadStore.updateProgress(
+                    context = this,
+                    id = id,
+                    bytes = receivedBytes,
+                    total = 0L,
+                    hlsSegment = index,
+                    hlsSegmentOffset = receivedBytes,
+                )
+                DownloadStore.flush(this)
                 val segment = segments[index]
+                val segmentStartedAt = System.currentTimeMillis()
                 var bytes = fetchBytes(segment.url, record)
                 segment.key?.let { (keyUrl, ivHex) ->
                     val keyBytes = fetchBytes(keyUrl, record)
@@ -682,16 +745,24 @@ class DownloadService : Service() {
                     bytes = cipher.doFinal(bytes)
                 }
                 output.write(bytes)
+                output.flush()
                 index++
                 receivedBytes += bytes.size
+                rate = smoothedBytesPerSecond(
+                    previous = rate,
+                    deltaBytes = bytes.size.toLong(),
+                    elapsedMs = System.currentTimeMillis() - segmentStartedAt,
+                )
                 DownloadStore.updateProgress(
                     context = this,
                     id = id,
                     bytes = receivedBytes,
                     total = 0L,
                     hlsSegment = index,
+                    hlsSegmentOffset = receivedBytes,
+                    bytesPerSecond = rate,
                 )
-                updateNotification()
+                notifyProgress()
             }
             output.flush()
         }
@@ -877,7 +948,16 @@ class DownloadService : Service() {
         return builder.build()
     }
 
+    /** Progress-tick notification: same content, but at most one rebuild every two seconds. */
+    private fun notifyProgress() {
+        val now = System.currentTimeMillis()
+        if (now - lastNotificationAt < NOTIFICATION_MIN_INTERVAL_MS) return
+        lastNotificationAt = now
+        updateNotification()
+    }
+
     private fun updateNotification() {
+        lastNotificationAt = System.currentTimeMillis()
         try {
             notifications.notify(NOTIFICATION_ID, buildNotification())
         } catch (_: SecurityException) {
@@ -909,6 +989,60 @@ internal fun resumeDecision(startOffset: Long, responseCode: Int): ResumeAction 
 /** True when a failed attempt left more on disk than the previous failure did. */
 internal fun downloadAdvanced(lastBytes: Long, lastSegment: Int, bytes: Long, segment: Int): Boolean =
     bytes > lastBytes || segment > lastSegment
+
+/**
+ * Smooths a download rate for display: the newest sample gets a quarter of the
+ * weight, so the number does not jump between progress ticks. Pure, so it is
+ * testable without a device.
+ */
+internal fun smoothedBytesPerSecond(previous: Long, deltaBytes: Long, elapsedMs: Long): Long {
+    if (deltaBytes <= 0L || elapsedMs <= 0L) return previous.coerceAtLeast(0L)
+    val instant = deltaBytes * 1000L / elapsedMs
+    if (previous <= 0L) return instant
+    return ((previous * 3L) + instant) / 4L
+}
+
+/**
+ * Where an interrupted HLS download has to continue, and how much of the file
+ * survives. [truncateTo] is the length the file must be cut back to before the
+ * first segment is fetched again; [startIndex] is the first segment still
+ * missing; [rewriteInit] says the file was reset, so the init segment has to be
+ * written again too.
+ */
+internal data class HlsResumePlan(
+    val startIndex: Int,
+    val truncateTo: Long,
+    val rewriteInit: Boolean,
+)
+
+/**
+ * Works out the resume point of an interrupted HLS download.
+ *
+ * [committedSegment] and [committedOffset] are the pair saved to disk before a
+ * segment was appended, so the file can legitimately hold a partial segment
+ * past [committedOffset]: those bytes are dropped. A record with no offset was
+ * written by an older version and keeps the old behaviour of trusting the file,
+ * except when the file holds bytes the record cannot explain at all.
+ */
+internal fun planHlsResume(
+    committedSegment: Int,
+    committedOffset: Long,
+    actualLength: Long,
+): HlsResumePlan {
+    val segment = committedSegment.coerceAtLeast(0)
+    val offset = committedOffset.coerceAtLeast(0L)
+    val actual = actualLength.coerceAtLeast(0L)
+    if (offset <= 0L) {
+        // No committed boundary: an older record. Nothing but the init segment
+        // can be in the file while the index still says zero segments, so those
+        // bytes are unexplained and the download starts over.
+        if (segment == 0 && actual > 0L) return HlsResumePlan(0, 0L, rewriteInit = true)
+        return HlsResumePlan(segment, actual, rewriteInit = false)
+    }
+    // The record is ahead of the file: nothing on disk can be trusted.
+    if (actual < offset) return HlsResumePlan(0, 0L, rewriteInit = true)
+    return HlsResumePlan(segment, offset, rewriteInit = false)
+}
 
 /**
  * Extracts the URI attribute from the first #EXT-X-MAP tag in the playlist.

@@ -74,6 +74,7 @@ import com.kodastream.app.ui.components.SectionHeader
 import com.kodastream.app.ui.components.episodeBadge
 import com.kodastream.app.ui.components.episodeBadgeDescription
 import com.kodastream.app.ui.components.episodeBadgeLabel
+import java.util.Locale
 
 /**
  * The Library's Downloads tab: every downloaded episode and movie, series
@@ -618,13 +619,42 @@ private fun stateLabel(download: Download): String = when (download.state) {
     DownloadStore.STATE_DONE -> stringResource(R.string.download_done)
     DownloadStore.STATE_DOWNLOADING -> {
         val fraction = download.progressFraction
-        if (fraction >= 0f) stringResource(R.string.download_downloading, (fraction * 100).toInt())
-        else stringResource(R.string.download_downloading, 0)
+        val percent = if (fraction >= 0f) (fraction * 100).toInt() else 0
+        val base = stringResource(R.string.download_downloading, percent)
+        // The rate is measured inside the download loop, so the row can show how
+        // fast it is going and how long is left without polling anything.
+        val rate = download.bytesPerSecond
+        if (rate <= 0L) {
+            base
+        } else {
+            val context = LocalContext.current
+            val speed = context.getString(R.string.download_speed, Formatter.formatFileSize(context, rate))
+            val eta = download.etaSeconds
+            if (eta > 0L) {
+                base + "  \u2022  " + speed + "  \u2022  " +
+                    context.getString(R.string.download_eta, formatEtaSeconds(eta))
+            } else {
+                base + "  \u2022  " + speed
+            }
+        }
     }
     DownloadStore.STATE_PAUSED -> stringResource(R.string.download_paused)
     DownloadStore.STATE_QUEUED -> stringResource(R.string.download_queued)
     DownloadStore.STATE_FAILED -> resolveDownloadErrorLabel(download.error, stringResource(R.string.download_failed))
     else -> stringResource(R.string.download_failed)
+}
+
+/** "3:45" under an hour, "1:02:03" above it. */
+internal fun formatEtaSeconds(seconds: Long): String {
+    val total = seconds.coerceAtLeast(0L)
+    val hours = total / 3600
+    val minutes = (total % 3600) / 60
+    val secs = total % 60
+    return if (hours > 0) {
+        String.format(Locale.US, "%d:%02d:%02d", hours, minutes, secs)
+    } else {
+        String.format(Locale.US, "%d:%02d", minutes, secs)
+    }
 }
 
 /**

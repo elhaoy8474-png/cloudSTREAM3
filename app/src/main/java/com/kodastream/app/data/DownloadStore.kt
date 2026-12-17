@@ -20,7 +20,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.FileOutputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 
 /**
  * The download list: one JSON record per file, same persistence and same
@@ -74,6 +76,16 @@ object DownloadStore {
         val hlsSegment: Int = 0,
         val hlsTotal: Int = 0,
         val hlsInitWritten: Boolean = false,
+        /**
+         * The file length that belongs to [hlsSegment]: the byte count the file
+         * had once that many segments were complete. A resume cuts the file back
+         * to it, so a segment that was written but never committed is fetched
+         * again instead of being appended a second time. 0 means "not recorded",
+         * which is what records written by older versions carry.
+         */
+        val hlsSegmentOffset: Long = 0,
+        /** Last measured rate in bytes per second; 0 while nothing is moving. */
+        val bytesPerSecond: Long = 0,
         val error: String? = null,
         val createdAt: Long = 0,
     ) {
@@ -85,6 +97,14 @@ object DownloadStore {
                 isHls -> if (hlsTotal > 0) hlsSegment.toFloat() / hlsTotal else -1f
                 totalBytes > 0 -> receivedBytes.toFloat() / totalBytes
                 else -> -1f
+            }
+
+        /** Seconds left at the measured rate, or 0 when the size or rate is unknown. */
+        val etaSeconds: Long
+            get() {
+                val rate = bytesPerSecond
+                if (rate <= 0L || totalBytes <= receivedBytes) return 0L
+                return (totalBytes - receivedBytes) / rate
             }
     }
 
@@ -159,6 +179,8 @@ object DownloadStore {
         total: Long = 0L,
         hlsSegment: Int? = null,
         hlsInitWritten: Boolean? = null,
+        hlsSegmentOffset: Long? = null,
+        bytesPerSecond: Long? = null,
     ) {
         synchronized(this) {
             appContext = context.applicationContext
@@ -169,6 +191,8 @@ object DownloadStore {
                         totalBytes = if (total > 0L) total else entry.totalBytes,
                         hlsSegment = hlsSegment ?: entry.hlsSegment,
                         hlsInitWritten = hlsInitWritten ?: entry.hlsInitWritten,
+                        hlsSegmentOffset = hlsSegmentOffset ?: entry.hlsSegmentOffset,
+                        bytesPerSecond = bytesPerSecond ?: entry.bytesPerSecond,
                     )
                 } else {
                     entry
@@ -468,6 +492,30 @@ object DownloadLocations {
             DocumentFile.fromSingleUri(context, Uri.parse(uriString))?.length() ?: 0
         uriString.startsWith("file://") -> File(Uri.parse(uriString).path!!).length()
         else -> 0
+    }
+
+    /**
+     * Cuts the file back to [length] bytes. Used on resume to drop a partially
+     * written HLS segment that the saved index does not account for.
+     */
+    fun truncate(context: Context, uriString: String, length: Long) {
+        val target = length.coerceAtLeast(0L)
+        when {
+            uriString.startsWith("content://") -> {
+                val pfd = context.contentResolver.openFileDescriptor(Uri.parse(uriString), "rw") ?: return
+                try {
+                    // The stream must not be closed here: that would close the
+                    // descriptor the parcel owns. Closing the parcel ends both.
+                    FileOutputStream(pfd.fileDescriptor).channel.truncate(target)
+                } finally {
+                    pfd.close()
+                }
+            }
+
+            uriString.startsWith("file://") -> {
+                RandomAccessFile(File(Uri.parse(uriString).path!!), "rw").use { it.setLength(target) }
+            }
+        }
     }
 
     fun openOutput(context: Context, uriString: String, append: Boolean): OutputStream = when {
