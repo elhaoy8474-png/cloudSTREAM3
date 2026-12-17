@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Downloading
 import androidx.compose.material.icons.rounded.PauseCircle
+import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
@@ -87,6 +88,7 @@ fun DownloadsSection(
     contentPadding: PaddingValues,
     onOpenItem: (DetailsArgs) -> Unit,
     onResume: (PlayerArgs) -> Unit,
+    onOpenDownloads: () -> Unit,
 ) {
     val context = LocalContext.current
     var downloads by remember { mutableStateOf(DownloadStore.current(context)) }
@@ -122,6 +124,12 @@ fun DownloadsSection(
                     color = MaterialTheme.colorScheme.onBackground,
                     modifier = Modifier.weight(1f),
                 )
+                IconButton(onClick = onOpenDownloads) {
+                    Icon(
+                        imageVector = Icons.Rounded.OpenInBrowser,
+                        contentDescription = stringResource(R.string.downloads_open_screen),
+                    )
+                }
                 val queuedDownloads = remember(downloads) { queuedDownloads(downloads) }
                 if (queuedDownloads.isNotEmpty()) {
                     TextButton(

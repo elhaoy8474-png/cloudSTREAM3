@@ -146,6 +146,7 @@ fun LibraryScreen(
     contentPadding: PaddingValues,
     onOpenItem: (DetailsArgs) -> Unit,
     onResume: (PlayerArgs) -> Unit,
+    onOpenDownloads: () -> Unit,
 ) {
     val context = LocalContext.current
     val viewModel: LibraryViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
@@ -436,6 +437,7 @@ fun LibraryScreen(
                     contentPadding = contentPadding,
                     onOpenItem = onOpenItem,
                     onResume = onResume,
+                    onOpenDownloads = onOpenDownloads,
                 )
                 return@Column
             }

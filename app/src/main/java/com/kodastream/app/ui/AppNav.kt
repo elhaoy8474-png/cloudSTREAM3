@@ -136,6 +136,7 @@ import com.kodastream.app.ui.components.AnimatedBackground
 import com.kodastream.app.ui.components.softSpring
 import com.kodastream.app.ui.details.DetailsScreen
 import com.kodastream.app.ui.details.DetailsViewModel
+import com.kodastream.app.ui.downloads.DownloadsScreen
 import com.kodastream.app.ui.extensions.ExtensionsScreen
 import com.kodastream.app.ui.history.HistoryScreen
 import com.kodastream.app.ui.home.ExpandedHomeViewModel
@@ -172,6 +173,7 @@ private object Routes {
     const val EXTENSIONS = "extensions"
     const val SETTINGS = "settings"
     const val SECTION = "section"
+    const val DOWNLOADS = "downloads"
     const val DETAILS = "details/{id}"
 }
 
@@ -641,6 +643,15 @@ private fun AppNavGraph(
         composable(Routes.LIBRARY) {
             LibraryScreen(
                 contentPadding = contentPadding,
+                onOpenItem = navController::openDetails,
+                onResume = { playerArgs -> openPlayer(playerArgs) },
+                onOpenDownloads = { navController.navigate(Routes.DOWNLOADS) },
+            )
+        }
+        composable(Routes.DOWNLOADS) {
+            DownloadsScreen(
+                contentPadding = contentPadding,
+                onBack = { navController.popBackStack() },
                 onOpenItem = navController::openDetails,
                 onResume = { playerArgs -> openPlayer(playerArgs) },
             )
