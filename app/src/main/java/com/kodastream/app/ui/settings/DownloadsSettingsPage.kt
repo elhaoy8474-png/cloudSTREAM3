@@ -100,7 +100,7 @@ internal fun DownloadsSettingsPage(onBack: () -> Unit) {
                     icon = Icons.Rounded.Download,
                     title = stringResource(R.string.download_segment_concurrency),
                     supporting = stringResource(R.string.download_segment_concurrency_summary),
-                    options = listOf(1, 2, 3, 4, 5, 6),
+                    options = listOf(1, 2, 3, 4, 5, 6, 7, 8),
                     selected = downloadSegments,
                     label = { it.toString() },
                     onSelect = { value ->

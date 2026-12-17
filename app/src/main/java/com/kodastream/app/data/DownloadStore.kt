@@ -86,6 +86,19 @@ object DownloadStore {
         val hlsSegmentOffset: Long = 0,
         /** Last measured rate in bytes per second; 0 while nothing is moving. */
         val bytesPerSecond: Long = 0,
+        /**
+         * Multi-connection progress for a direct file: how many fixed-size
+         * pieces are already in the target, and the target length that belongs
+         * to them. A resume cuts back to that length before fetching the next
+         * piece, so a killed download never duplicates or loses bytes. 0 means
+         * the file is downloaded on one connection, which is also what records
+         * written by older versions carry.
+         */
+        val directPieces: Int = 0,
+        val directPieceOffset: Long = 0,
+        /** Size of every piece but the last, and the total the layout was built for. */
+        val directPieceSize: Long = 0,
+        val directTotal: Long = 0,
         val error: String? = null,
         val createdAt: Long = 0,
     ) {
@@ -181,6 +194,8 @@ object DownloadStore {
         hlsInitWritten: Boolean? = null,
         hlsSegmentOffset: Long? = null,
         bytesPerSecond: Long? = null,
+        directPieces: Int? = null,
+        directPieceOffset: Long? = null,
     ) {
         synchronized(this) {
             appContext = context.applicationContext
@@ -193,6 +208,8 @@ object DownloadStore {
                         hlsInitWritten = hlsInitWritten ?: entry.hlsInitWritten,
                         hlsSegmentOffset = hlsSegmentOffset ?: entry.hlsSegmentOffset,
                         bytesPerSecond = bytesPerSecond ?: entry.bytesPerSecond,
+                        directPieces = directPieces ?: entry.directPieces,
+                        directPieceOffset = directPieceOffset ?: entry.directPieceOffset,
                     )
                 } else {
                     entry

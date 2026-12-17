@@ -513,12 +513,55 @@ class DownloadService : Service() {
     }
 
     /** One file of bytes: streams to the target and resumes with HTTP Range. */
-    private fun downloadDirect(id: String, job: Job?) {
+    private suspend fun downloadDirect(id: String, job: Job?) {
         val record = DownloadStore.find(this, id) ?: return
         val resume = record.receivedBytes > 0
         var uri = DownloadLocations.ensureTarget(this, record, fresh = !resume)
             ?: throw IOException("Cannot create the target file")
         var startOffset = if (resume) DownloadLocations.fileLength(this, uri) else 0L
+
+        val client = clientFor(record)
+        val connections = directConcurrency(AppPrefs.downloadSegmentConcurrency(this))
+        if (connections > 1) {
+            // One small range request decides whether this server can serve the
+            // file in parallel pieces at all.
+            val probe = probeRange(client, record)
+            val resumingPieces = record.directPieceSize > 0L &&
+                record.directPieces > 0 &&
+                record.directTotal == probe.total
+            if (shouldSegmentDirect(probe.supported, probe.total, connections) &&
+                (startOffset == 0L || resumingPieces)
+            ) {
+                val pool = segmentClient(client, connections)
+                val finished = try {
+                    downloadDirectSegmented(
+                        id = id,
+                        job = job,
+                        uri = uri,
+                        record = record,
+                        pool = pool,
+                        total = probe.total,
+                        connections = connections,
+                        tempDir = directTempDir(id),
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    // Never fail the download because the pool did: drop the
+                    // staged pieces and finish on one connection instead.
+                    logWarning(TAG, "Multi-connection download failed (${t.message}); falling back to one connection")
+                    directTempDir(id).deleteRecursively()
+                    DownloadStore.update(this, id) { d ->
+                        d.copy(directPieces = 0, directPieceOffset = 0L, directPieceSize = 0L, directTotal = 0L)
+                    }
+                    false
+                }
+                if (finished) return
+                // Whatever reached the file is a valid prefix; carry on from it.
+                startOffset = DownloadLocations.fileLength(this, uri)
+                DownloadStore.update(this, id) { d -> d.copy(receivedBytes = startOffset) }
+            }
+        }
 
         val headers = safeHeaders(record.headers)
         val request = Request.Builder()
@@ -532,7 +575,7 @@ class DownloadService : Service() {
             }
             .build()
 
-        clientFor(record).newCall(request).execute().use { response ->
+        client.newCall(request).execute().use { response ->
             if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
             val decision = resumeDecision(startOffset, response.code)
             if (decision == ResumeAction.ERROR) throw IOException("HTTP ${response.code}")
@@ -833,6 +876,223 @@ class DownloadService : Service() {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    /** Where the pieces of a multi-connection direct download wait for their turn. */
+    private fun directTempDir(id: String): File =
+        File(File(cacheDir, "direct_parts"), id.hashCode().toString())
+
+    /**
+     * One byte with a Range header: 206 plus a Content-Range total means the
+     * server can serve this file in pieces. A 200 means it ignored the range,
+     * and the body is closed unread.
+     */
+    private fun probeRange(client: OkHttpClient, record: DownloadStore.Download): RangeProbe {
+        val request = Request.Builder()
+            .url(record.linkUrl)
+            .headers(safeHeaders(record.headers).toHeaders())
+            .apply {
+                if (record.headers.keys.none { it.equals("user-agent", ignoreCase = true) }) {
+                    header("User-Agent", USER_AGENT)
+                }
+                header("Range", "bytes=0-0")
+            }
+            .build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
+                if (response.code == 206) {
+                    val total = response.header("Content-Range")
+                        ?.substringAfterLast('/')
+                        ?.trim()
+                        ?.toLongOrNull()
+                        ?: -1L
+                    val acceptRanges = response.header("Accept-Ranges")
+                        ?.contains("bytes", ignoreCase = true) == true
+                    RangeProbe(supported = acceptRanges && total > 0L, total = total)
+                } else {
+                    val total = response.body?.contentLength() ?: -1L
+                    RangeProbe(supported = false, total = total)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            RangeProbe(supported = false, total = -1L)
+        }
+    }
+
+    /** Fetches one byte range into [file]; throws unless the server sends exactly that range. */
+    private fun fetchRangeToFile(
+        client: OkHttpClient,
+        record: DownloadStore.Download,
+        range: ByteRange,
+        file: File,
+    ) {
+        client.newCall(requestForRange(record, range)).execute().use { response ->
+            if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
+            if (response.code != 206) throw IOException("Range not honoured: HTTP ${response.code}")
+            val body = response.body ?: throw IOException("Empty body")
+            var written = 0L
+            body.byteStream().use { input ->
+                file.outputStream().use { output ->
+                    val buffer = ByteArray(256 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        output.write(buffer, 0, read)
+                        written += read
+                    }
+                }
+            }
+            if (written != range.length) throw IOException("Short range: $written/${range.length} bytes")
+        }
+    }
+
+    private fun requestForRange(record: DownloadStore.Download, range: ByteRange): Request =
+        Request.Builder()
+            .url(record.linkUrl)
+            .headers(safeHeaders(record.headers).toHeaders())
+            .apply {
+                if (record.headers.keys.none { it.equals("user-agent", ignoreCase = true) }) {
+                    header("User-Agent", USER_AGENT)
+                }
+                header("Range", "bytes=${range.start}-${range.end}")
+            }
+            .build()
+
+    /** Fetches one round of pieces into cache files with the shared pool; throws if any fails. */
+    private suspend fun stagePieces(
+        job: Job?,
+        client: OkHttpClient,
+        record: DownloadStore.Download,
+        dir: File,
+        firstPiece: Int,
+        ranges: List<ByteRange>,
+    ): List<File> = coroutineScope {
+        if (!dir.exists() && !dir.mkdirs()) throw IOException("Cannot create the piece cache")
+        val staged = ranges.mapIndexed { offset, range ->
+            async(Dispatchers.IO) {
+                checkAlive(job)
+                val file = File(dir, "piece_${firstPiece + offset}.part")
+                fetchRangeToFile(client, record, range, file)
+                file
+            }
+        }
+        staged.awaitAll()
+    }
+
+    /**
+     * A direct file over several Range connections: pieces are staged in cache
+     * files and appended to the target in order, so the target is still written
+     * sequentially. Returns true when the file is complete; false means the
+     * caller should carry on with one connection.
+     */
+    private suspend fun downloadDirectSegmented(
+        id: String,
+        job: Job?,
+        uri: String,
+        record: DownloadStore.Download,
+        pool: OkHttpClient,
+        total: Long,
+        connections: Int,
+        tempDir: File,
+    ): Boolean {
+        val pieceSize = directPieceSize(total, connections)
+        if (pieceSize <= 0L) return false
+        val actual = DownloadLocations.fileLength(this, uri)
+        val plan = planDirectResume(
+            recordedPieces = record.directPieces,
+            recordedOffset = record.directPieceOffset,
+            recordedTotal = record.directTotal,
+            recordedPieceSize = record.directPieceSize,
+            actualLength = actual,
+            total = total,
+        ) ?: return false
+
+        val free = DownloadLocations.freeBytes(this)
+        if (DownloadLocations.shouldBlockForSpace(free, (total - plan.truncateTo).coerceAtLeast(0L))) {
+            throw NotEnoughSpaceException()
+        }
+
+        if (actual != plan.truncateTo) DownloadLocations.truncate(this, uri, plan.truncateTo)
+        var received = plan.truncateTo
+        var pieceIndex = plan.startPiece
+        DownloadStore.update(this, id) { d ->
+            d.copy(
+                receivedBytes = received,
+                totalBytes = total,
+                directPieces = pieceIndex,
+                directPieceOffset = received,
+                directPieceSize = pieceSize,
+                directTotal = total,
+                bytesPerSecond = 0L,
+            )
+        }
+        DownloadStore.flush(this)
+
+        tempDir.deleteRecursively()
+        var rate = 0L
+        try {
+            DownloadLocations.openOutput(this, uri, append = received > 0L).use { output ->
+                while (true) {
+                    checkAlive(job)
+                    val ranges = (0 until connections).mapNotNull { offset ->
+                        pieceRange(total, pieceSize, pieceIndex + offset)
+                    }
+                    if (ranges.isEmpty()) break
+                    val windowStartedAt = System.currentTimeMillis()
+                    val windowBytesBefore = received
+                    val staged = stagePieces(
+                        job = job,
+                        client = pool,
+                        record = record,
+                        dir = tempDir,
+                        firstPiece = pieceIndex,
+                        ranges = ranges,
+                    )
+                    for (i in staged.indices) {
+                        checkAlive(job)
+                        // The resume point is on disk before the bytes go in, the
+                        // same discipline the sequential paths use.
+                        DownloadStore.updateProgress(
+                            context = this,
+                            id = id,
+                            bytes = received,
+                            total = total,
+                            directPieces = pieceIndex,
+                            directPieceOffset = received,
+                        )
+                        DownloadStore.flush(this)
+                        received += appendSegmentFile(output, staged[i])
+                        staged[i].delete()
+                        pieceIndex++
+                        DownloadStore.updateProgress(
+                            context = this,
+                            id = id,
+                            bytes = received,
+                            total = total,
+                            directPieces = pieceIndex,
+                            directPieceOffset = received,
+                        )
+                    }
+                    rate = smoothedBytesPerSecond(
+                        previous = rate,
+                        deltaBytes = received - windowBytesBefore,
+                        elapsedMs = System.currentTimeMillis() - windowStartedAt,
+                    )
+                    DownloadStore.updateProgress(this, id, received, total, bytesPerSecond = rate)
+                    notifyProgress()
+                }
+                output.flush()
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+
+        if (received != total) throw IOException("Incomplete download: $received/$total bytes")
+        DownloadStore.updateProgress(this, id, received, total)
+        return true
     }
 
     /** Where parallel segments wait before they are appended in order. */
@@ -1155,6 +1415,76 @@ internal fun resumeDecision(startOffset: Long, responseCode: Int): ResumeAction 
 /** True when a failed attempt left more on disk than the previous failure did. */
 internal fun downloadAdvanced(lastBytes: Long, lastSegment: Int, bytes: Long, segment: Int): Boolean =
     bytes > lastBytes || segment > lastSegment
+
+/** One small range request tells us whether a direct file can come in pieces. */
+internal class RangeProbe(val supported: Boolean, val total: Long)
+
+/** Below this size a direct file is not worth splitting. */
+internal const val MIN_SEGMENTED_BYTES = 8L * 1024 * 1024L
+
+/** Pieces smaller than this make the bookkeeping cost more than it saves. */
+internal const val MIN_DIRECT_PIECE_BYTES = 4L * 1024 * 1024L
+
+/** Direct-file connections: the shared setting allows up to eight. */
+internal const val MAX_DIRECT_CONNECTIONS = 8
+
+/** Pieces per connection in one round, so the pool does not idle between rounds. */
+internal const val DIRECT_PIECES_PER_CONNECTION = 2
+
+/** A half-open byte range, inclusive on both ends like HTTP Range. */
+internal data class ByteRange(val start: Long, val end: Long) {
+    val length: Long get() = end - start + 1L
+}
+
+internal fun directConcurrency(configured: Int): Int =
+    configured.coerceIn(1, MAX_DIRECT_CONNECTIONS)
+
+/** True when this file can be fetched over several connections. */
+internal fun shouldSegmentDirect(acceptRanges: Boolean, total: Long, connections: Int): Boolean =
+    acceptRanges && total >= MIN_SEGMENTED_BYTES && directConcurrency(connections) > 1
+
+/**
+ * Size of one piece: the file split into two rounds of [connections] pieces,
+ * never smaller than [MIN_DIRECT_PIECE_BYTES].
+ */
+internal fun directPieceSize(total: Long, connections: Int): Long {
+    if (total <= 0L) return 0L
+    val pieces = directConcurrency(connections) * DIRECT_PIECES_PER_CONNECTION
+    val size = (total + pieces - 1L) / pieces
+    return size.coerceAtLeast(MIN_DIRECT_PIECE_BYTES)
+}
+
+/** The range of piece [index], or null once the file is used up. */
+internal fun pieceRange(total: Long, pieceSize: Long, index: Int): ByteRange? {
+    if (total <= 0L || pieceSize <= 0L || index < 0) return null
+    val start = pieceSize * index.toLong()
+    if (start >= total) return null
+    val end = minOf(start + pieceSize, total) - 1L
+    return ByteRange(start, end)
+}
+
+/**
+ * Where a multi-connection download has to continue. Null means the recorded
+ * state cannot be trusted, and the caller resumes on one connection instead.
+ */
+internal data class DirectResumePlan(val startPiece: Int, val truncateTo: Long)
+
+internal fun planDirectResume(
+    recordedPieces: Int,
+    recordedOffset: Long,
+    recordedTotal: Long,
+    recordedPieceSize: Long,
+    actualLength: Long,
+    total: Long,
+): DirectResumePlan? {
+    if (recordedPieces <= 0 && recordedOffset <= 0L) return DirectResumePlan(0, 0L)
+    if (recordedPieceSize <= 0L) return null
+    // A different total means a different layout: the recorded boundaries mean
+    // nothing now, so the single-connection resume takes over.
+    if (recordedTotal != total) return null
+    if (actualLength < recordedOffset) return null
+    return DirectResumePlan(recordedPieces.coerceAtLeast(0), recordedOffset.coerceAtLeast(0L))
+}
 
 /** Segment fetches in flight per download; 1 keeps the old sequential path. */
 internal const val MAX_SEGMENT_CONCURRENCY = 6

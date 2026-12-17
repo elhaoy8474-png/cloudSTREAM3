@@ -515,12 +515,15 @@ object AppPrefs {
         prefs(context).edit { putInt(KEY_DL_MAX, value.coerceIn(1, 3)) }
     }
 
-    /** How many HLS segments one download fetches at once; 1 is one at a time. */
+    /**
+     * Parallel connections one download may use: HLS segments and direct-file
+     * pieces both read this. 1 is one connection at a time, the old behaviour.
+     */
     fun downloadSegmentConcurrency(context: Context): Int =
-        prefs(context).getInt(KEY_DL_SEGMENTS, 4).coerceIn(1, 6)
+        prefs(context).getInt(KEY_DL_SEGMENTS, 4).coerceIn(1, 8)
 
     fun setDownloadSegmentConcurrency(context: Context, value: Int) {
-        prefs(context).edit { putInt(KEY_DL_SEGMENTS, value.coerceIn(1, 6)) }
+        prefs(context).edit { putInt(KEY_DL_SEGMENTS, value.coerceIn(1, 8)) }
     }
 
     /** True once the one-time move into per-title folders has run. */

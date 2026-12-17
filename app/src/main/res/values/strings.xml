@@ -353,8 +353,8 @@
     <string name="download_wifi_only">Download over Wi-Fi only</string>
     <string name="download_wifi_summary">When on, downloads wait for Wi-Fi.</string>
     <string name="download_max_concurrent">Maximum simultaneous downloads</string>
-    <string name="download_segment_concurrency">Parallel segments per download</string>
-    <string name="download_segment_concurrency_summary">How many pieces of an HLS stream are fetched at once. 1 keeps the old one-at-a-time behaviour.</string>
+    <string name="download_segment_concurrency">Parallel connections per download</string>
+    <string name="download_segment_concurrency_summary">How many parts of a stream are fetched at once: up to 6 for HLS segments, up to 8 for direct files. 1 keeps the old one-at-a-time behaviour.</string>
     <string name="cd_download">Download</string>
     <string name="cd_download_pause">Pause download</string>
     <string name="cd_download_resume">Resume download</string>
