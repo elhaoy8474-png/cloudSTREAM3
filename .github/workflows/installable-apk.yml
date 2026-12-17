@@ -38,7 +38,9 @@ jobs:
           cp "$SRC" dist/cloud3-test-unsigned.apk
           # Drop the x86 emulator libraries: no phone needs them, and they are
           # a third of the file.
-          zip -q -d dist/cloud3-test-unsigned.apk "lib/x86/*" "lib/x86_64/*"
+          if unzip -l dist/cloud3-test-unsigned.apk | grep -q "lib/x86"; then
+            zip -q -d dist/cloud3-test-unsigned.apk "lib/x86/*" "lib/x86_64/*"
+          fi
           "$BT/zipalign" -f -p 4 dist/cloud3-test-unsigned.apk dist/cloud3-test-aligned.apk
           keytool -genkeypair -v -keystore test.jks -storepass cloud3test -keypass cloud3test \
             -alias cloud3test -keyalg RSA -keysize 2048 -validity 10000 \
