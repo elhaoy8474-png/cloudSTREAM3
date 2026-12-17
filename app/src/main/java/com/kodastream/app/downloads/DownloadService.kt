@@ -33,16 +33,22 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import okhttp3.Dispatcher
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.IOException
+import java.io.OutputStream
 import java.net.URI
 import java.time.Duration
 import javax.crypto.Cipher
@@ -607,7 +613,7 @@ class DownloadService : Service() {
     private class Segment(val url: String, val key: Pair<String, String>?)
 
     /** An HLS stream: fetch the playlist, download every segment (AES-128 aware), append to one .ts file. */
-    private fun downloadHls(id: String, job: Job?) {
+    private suspend fun downloadHls(id: String, job: Job?) {
         val record = DownloadStore.find(this, id) ?: return
         val resume = record.hlsSegment > 0 || record.hlsInitWritten
         val uri = DownloadLocations.ensureTarget(this, record, fresh = !resume)
@@ -688,84 +694,241 @@ class DownloadService : Service() {
             DownloadStore.flush(this)
         }
 
-        var rate = 0L
-        DownloadLocations.openOutput(this, uri, append = plan.truncateTo > 0L).use { output ->
-            if (initUrl != null && !initDone && index == 0) {
-                checkAlive(job)
-                val initBytes = fetchBytes(initUrl, record)
-                output.write(initBytes)
-                output.flush()
-                receivedBytes += initBytes.size
-                initDone = true
-                DownloadStore.updateProgress(
-                    context = this,
-                    id = id,
-                    bytes = receivedBytes,
-                    total = 0L,
-                    hlsSegment = 0,
-                    hlsInitWritten = true,
-                    hlsSegmentOffset = receivedBytes,
-                )
-                DownloadStore.flush(this)
-            }
+        // Segments are fetched ahead of the append cursor: a bounded window is
+        // staged into cache files in parallel, then appended in strict index
+        // order, so the target file is still written sequentially and a resume
+        // point is still committed before every append.
+        val concurrency = segmentConcurrency(AppPrefs.downloadSegmentConcurrency(this))
+        val tempDir = segmentTempDir(id)
+        tempDir.deleteRecursively()
+        val keyCache = HashMap<String, ByteArray>()
+        val client = clientFor(record)
+        val segmentPool = if (concurrency > 1) segmentClient(client, concurrency) else null
+        var parallel = segmentPool != null
 
-            while (index < segments.size) {
-                checkAlive(job)
-                // Commit "this many segments, this many bytes" to disk BEFORE the
-                // bytes go in, so a kill mid-segment leaves a resume point the
-                // file can always be cut back to.
-                DownloadStore.updateProgress(
-                    context = this,
-                    id = id,
-                    bytes = receivedBytes,
-                    total = 0L,
-                    hlsSegment = index,
-                    hlsSegmentOffset = receivedBytes,
-                )
-                DownloadStore.flush(this)
-                val segment = segments[index]
-                val segmentStartedAt = System.currentTimeMillis()
-                var bytes = fetchBytes(segment.url, record)
-                segment.key?.let { (keyUrl, ivHex) ->
-                    val keyBytes = fetchBytes(keyUrl, record)
-                    val iv = if (ivHex.isNotBlank()) {
-                        ivHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-                    } else {
-                        // Default IV: the media sequence number, big endian.
-                        ByteArray(16).also { buffer ->
-                            var n = mediaSequence + index
-                            for (i in 15 downTo 0) {
-                                buffer[i] = (n and 0xFF).toByte()
-                                n = n shr 8
-                            }
-                        }
-                    }
-                    val cipher = Cipher.getInstance("AES/CBC/NoPadding")
-                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(iv))
-                    bytes = cipher.doFinal(bytes)
+        var rate = 0L
+        try {
+            DownloadLocations.openOutput(this, uri, append = plan.truncateTo > 0L).use { output ->
+                if (initUrl != null && !initDone && index == 0) {
+                    checkAlive(job)
+                    val initBytes = fetchBytesWith(client, initUrl, record)
+                    output.write(initBytes)
+                    output.flush()
+                    receivedBytes += initBytes.size
+                    initDone = true
+                    DownloadStore.updateProgress(
+                        context = this,
+                        id = id,
+                        bytes = receivedBytes,
+                        total = 0L,
+                        hlsSegment = 0,
+                        hlsInitWritten = true,
+                        hlsSegmentOffset = receivedBytes,
+                    )
+                    DownloadStore.flush(this)
                 }
-                output.write(bytes)
+
+                while (index < segments.size) {
+                    checkAlive(job)
+                    if (parallel && segmentPool != null && segments.size - index > 1) {
+                        val windowEnd = segmentWindowEnd(index, segments.size, concurrency)
+                        val windowStartedAt = System.currentTimeMillis()
+                        val windowBytesBefore = receivedBytes
+                        val staged = try {
+                            stageSegments(
+                                job = job,
+                                client = segmentPool,
+                                record = record,
+                                segments = segments,
+                                from = index,
+                                to = windowEnd,
+                                mediaSequence = mediaSequence,
+                                keyCache = keyCache,
+                                dir = tempDir,
+                                permits = concurrency,
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (t: Throwable) {
+                            // A failure inside the pool never fails the download:
+                            // drop what was staged and finish the old way.
+                            logWarning(TAG, "Parallel segments failed (${t.message}); falling back to sequential")
+                            tempDir.deleteRecursively()
+                            null
+                        }
+                        if (staged != null) {
+                            for (offset in staged.indices) {
+                                val segmentIndex = index + offset
+                                checkAlive(job)
+                                // Same discipline as the sequential path: the resume
+                                // point is on disk before the bytes go in.
+                                DownloadStore.updateProgress(
+                                    context = this,
+                                    id = id,
+                                    bytes = receivedBytes,
+                                    total = 0L,
+                                    hlsSegment = segmentIndex,
+                                    hlsSegmentOffset = receivedBytes,
+                                )
+                                DownloadStore.flush(this)
+                                receivedBytes += appendSegmentFile(output, staged[offset])
+                                staged[offset].delete()
+                                index = segmentIndex + 1
+                                DownloadStore.updateProgress(
+                                    context = this,
+                                    id = id,
+                                    bytes = receivedBytes,
+                                    total = 0L,
+                                    hlsSegment = index,
+                                    hlsSegmentOffset = receivedBytes,
+                                )
+                            }
+                            rate = smoothedBytesPerSecond(
+                                previous = rate,
+                                deltaBytes = receivedBytes - windowBytesBefore,
+                                elapsedMs = System.currentTimeMillis() - windowStartedAt,
+                            )
+                            DownloadStore.updateProgress(this, id, receivedBytes, 0L, bytesPerSecond = rate)
+                            notifyProgress()
+                            continue
+                        }
+                        parallel = false
+                    }
+
+                    // Sequential: one segment at a time.
+                    DownloadStore.updateProgress(
+                        context = this,
+                        id = id,
+                        bytes = receivedBytes,
+                        total = 0L,
+                        hlsSegment = index,
+                        hlsSegmentOffset = receivedBytes,
+                    )
+                    DownloadStore.flush(this)
+                    val segment = segments[index]
+                    val segmentStartedAt = System.currentTimeMillis()
+                    val bytes = fetchSegmentBytes(client, record, segment, index, mediaSequence, keyCache)
+                    output.write(bytes)
+                    output.flush()
+                    index++
+                    receivedBytes += bytes.size
+                    rate = smoothedBytesPerSecond(
+                        previous = rate,
+                        deltaBytes = bytes.size.toLong(),
+                        elapsedMs = System.currentTimeMillis() - segmentStartedAt,
+                    )
+                    DownloadStore.updateProgress(
+                        context = this,
+                        id = id,
+                        bytes = receivedBytes,
+                        total = 0L,
+                        hlsSegment = index,
+                        hlsSegmentOffset = receivedBytes,
+                        bytesPerSecond = rate,
+                    )
+                    notifyProgress()
+                }
                 output.flush()
-                index++
-                receivedBytes += bytes.size
-                rate = smoothedBytesPerSecond(
-                    previous = rate,
-                    deltaBytes = bytes.size.toLong(),
-                    elapsedMs = System.currentTimeMillis() - segmentStartedAt,
-                )
-                DownloadStore.updateProgress(
-                    context = this,
-                    id = id,
-                    bytes = receivedBytes,
-                    total = 0L,
-                    hlsSegment = index,
-                    hlsSegmentOffset = receivedBytes,
-                    bytesPerSecond = rate,
-                )
-                notifyProgress()
             }
-            output.flush()
+        } finally {
+            tempDir.deleteRecursively()
         }
+    }
+
+    /** Where parallel segments wait before they are appended in order. */
+    private fun segmentTempDir(id: String): File =
+        File(File(cacheDir, "hls_segments"), id.hashCode().toString())
+
+    /**
+     * A client for the segment pool: same connection pool, interceptors and
+     * signed headers as the player's, with its own dispatcher so the pool is
+     * bounded and one host never gets more than [MAX_SEGMENT_REQUESTS_PER_HOST]
+     * connections at a time.
+     */
+    private fun segmentClient(base: OkHttpClient, concurrency: Int): OkHttpClient {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = concurrency
+            maxRequestsPerHost = segmentPerHostCap(concurrency)
+        }
+        return base.newBuilder().dispatcher(dispatcher).build()
+    }
+
+    /** Fetches segments [from, to) into cache files with a bounded pool; throws if any of them fails. */
+    private suspend fun stageSegments(
+        job: Job?,
+        client: OkHttpClient,
+        record: DownloadStore.Download,
+        segments: List<Segment>,
+        from: Int,
+        to: Int,
+        mediaSequence: Long,
+        keyCache: MutableMap<String, ByteArray>,
+        dir: File,
+        permits: Int,
+    ): List<File> = coroutineScope {
+        if (!dir.exists() && !dir.mkdirs()) throw IOException("Cannot create the segment cache")
+        val slots = Semaphore(permits)
+        val staged = (from until to).map { i ->
+            async(Dispatchers.IO) {
+                slots.withPermit {
+                    checkAlive(job)
+                    val bytes = fetchSegmentBytes(client, record, segments[i], i, mediaSequence, keyCache)
+                    File(dir, segmentTempName(i)).also { it.writeBytes(bytes) }
+                }
+            }
+        }
+        staged.awaitAll()
+    }
+
+    /** Copies one staged segment into the target file; returns the bytes written. */
+    private fun appendSegmentFile(output: OutputStream, file: File): Long {
+        var written = 0L
+        file.inputStream().use { input ->
+            val buffer = ByteArray(256 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                output.write(buffer, 0, read)
+                written += read
+            }
+        }
+        output.flush()
+        return written
+    }
+
+    /**
+     * One segment, decrypted when the playlist gave it a key. The AES key is
+     * fetched once per playlist and reused, not once per segment.
+     */
+    private fun fetchSegmentBytes(
+        client: OkHttpClient,
+        record: DownloadStore.Download,
+        segment: Segment,
+        index: Int,
+        mediaSequence: Long,
+        keyCache: MutableMap<String, ByteArray>,
+    ): ByteArray {
+        val raw = fetchBytesWith(client, segment.url, record)
+        val key = segment.key ?: return raw
+        val (keyUrl, ivHex) = key
+        val keyBytes = synchronized(keyCache) {
+            keyCache.getOrPut(keyUrl) { fetchBytesWith(client, keyUrl, record) }
+        }
+        val iv = if (ivHex.isNotBlank()) {
+            ivHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        } else {
+            // Default IV: the media sequence number, big endian.
+            ByteArray(16).also { buffer ->
+                var n = mediaSequence + index
+                for (i in 15 downTo 0) {
+                    buffer[i] = (n and 0xFF).toByte()
+                    n = n shr 8
+                }
+            }
+        }
+        val cipher = Cipher.getInstance("AES/CBC/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(iv))
+        return cipher.doFinal(raw)
     }
 
     /** Saves the provider's subtitle beside the video, same folder, same name. */
@@ -848,7 +1011,10 @@ class DownloadService : Service() {
         }
 
     private fun fetchBytes(url: String, record: DownloadStore.Download): ByteArray =
-        clientFor(record).newCall(requestFor(url, clientFor(record), record.headers)).execute().use { response ->
+        fetchBytesWith(clientFor(record), url, record)
+
+    private fun fetchBytesWith(client: OkHttpClient, url: String, record: DownloadStore.Download): ByteArray =
+        client.newCall(requestFor(url, client, record.headers)).execute().use { response ->
             if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
             if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
             response.body?.bytes() ?: throw IOException("Empty body")
@@ -989,6 +1155,29 @@ internal fun resumeDecision(startOffset: Long, responseCode: Int): ResumeAction 
 /** True when a failed attempt left more on disk than the previous failure did. */
 internal fun downloadAdvanced(lastBytes: Long, lastSegment: Int, bytes: Long, segment: Int): Boolean =
     bytes > lastBytes || segment > lastSegment
+
+/** Segment fetches in flight per download; 1 keeps the old sequential path. */
+internal const val MAX_SEGMENT_CONCURRENCY = 6
+
+/** The segment pool never opens more than this many connections to one host. */
+internal const val MAX_SEGMENT_REQUESTS_PER_HOST = 4
+
+/** Clamps the configured pool size into the range the downloader supports. */
+internal fun segmentConcurrency(configured: Int): Int = configured.coerceIn(1, MAX_SEGMENT_CONCURRENCY)
+
+/** Per-host connection cap for the segment pool. */
+internal fun segmentPerHostCap(concurrency: Int): Int =
+    segmentConcurrency(concurrency).coerceAtMost(MAX_SEGMENT_REQUESTS_PER_HOST)
+
+/**
+ * End (exclusive) of one parallel window: two segments staged per permit, so
+ * the pool does not idle while the append catches up.
+ */
+internal fun segmentWindowEnd(index: Int, total: Int, concurrency: Int): Int =
+    minOf(index + segmentConcurrency(concurrency) * 2, total)
+
+/** Cache file name for one staged segment. */
+internal fun segmentTempName(index: Int): String = "$index.part"
 
 /**
  * Smooths a download rate for display: the newest sample gets a quarter of the

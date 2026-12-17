@@ -52,6 +52,7 @@ object AppPrefs {
     private const val KEY_DL_TREE = "download_tree_uri"
     const val KEY_DL_WIFI = "download_wifi_only"
     const val KEY_DL_MAX = "download_max_concurrent"
+    private const val KEY_DL_SEGMENTS = "download_segment_concurrency"
     private const val KEY_DL_SERVER = "download_last_server"
     private const val KEY_DL_FOLDERS_DONE = "download_folders_migrated"
     private const val KEY_EXTERNAL_MANAGER = "external_download_manager"
@@ -512,6 +513,14 @@ object AppPrefs {
 
     fun setDownloadMaxConcurrent(context: Context, value: Int) {
         prefs(context).edit { putInt(KEY_DL_MAX, value.coerceIn(1, 3)) }
+    }
+
+    /** How many HLS segments one download fetches at once; 1 is one at a time. */
+    fun downloadSegmentConcurrency(context: Context): Int =
+        prefs(context).getInt(KEY_DL_SEGMENTS, 4).coerceIn(1, 6)
+
+    fun setDownloadSegmentConcurrency(context: Context, value: Int) {
+        prefs(context).edit { putInt(KEY_DL_SEGMENTS, value.coerceIn(1, 6)) }
     }
 
     /** True once the one-time move into per-title folders has run. */
