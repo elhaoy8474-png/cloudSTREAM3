@@ -1057,7 +1057,7 @@
     <string name="notifications_prompt_later">ليس الآن</string>
     <string name="notifications_permission_needed">اسمح بالإشعارات من إعدادات النظام لتفعيلها.</string>
     <string name="settings_export_data">تصدير البيانات</string>
-    <string name="settings_export_data_summary">حفظ المكتبة وسجل المشاهدة والإعدادات في ملف JSON</string>
+    <string name="settings_export_data_summary">حفظ المكتبة وسجل المشاهدة ومستودعات الإضافات والإعدادات في ملف JSON</string>
     <string name="settings_import_data">استيراد البيانات</string>
     <string name="settings_import_data_summary">استعادة البيانات من ملف نسخة احتياطية JSON</string>
     <string name="data_export_success">تم تصدير البيانات بنجاح</string>
@@ -1074,6 +1074,7 @@
     <string name="data_import_section_watched">تمت مشاهدته: %1$d عنصر (%2$d استبدال)</string>
     <string name="data_import_section_search">سجل البحث: %1$d استعلام</string>
     <string name="data_import_section_prefs">الإعدادات: %1$d خيار</string>
+    <string name="data_import_section_repositories">مستودعات الإضافات: %1$d (%2$d موجود بالفعل)</string>
     <string name="download_max_concurrent_summary">قد تؤدي القيم الأعلى (مثل 3) إلى حظر عنوان IP من قِبل الخادم (HTTP 502) في بعض المزودات. يُفضل إبقاؤها على 2 للأمان.</string>
     <string name="fetching_season_links">جارٍ جلب الروابط، يرجى الانتظار…</string>
     <string name="download_waiting_wifi">في انتظار الواي فاي</string>

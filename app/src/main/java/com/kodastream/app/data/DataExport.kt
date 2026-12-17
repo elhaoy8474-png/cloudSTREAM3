@@ -6,9 +6,19 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.mapper
+import com.lagradost.cloudstream3.plugins.ExtensionStore
+import com.lagradost.cloudstream3.plugins.PluginManager
+import com.lagradost.cloudstream3.plugins.RepositoryData
 import java.time.Instant
 
-const val DATA_EXPORT_VERSION = 1
+const val DATA_EXPORT_VERSION = 2
+
+/**
+ * Version 1 files have no extension-repository section. They are still read,
+ * with that section empty, so a backup taken before repositories were carried
+ * keeps working instead of failing to import.
+ */
+const val MIN_SUPPORTED_EXPORT_VERSION = 1
 
 @JsonIgnoreProperties(ignoreUnknown = true)
 data class DataExport(
@@ -19,6 +29,7 @@ data class DataExport(
     @JsonProperty("watched") val watched: WatchedExport = WatchedExport(),
     @JsonProperty("search_history") val searchHistory: List<String> = emptyList(),
     @JsonProperty("app_prefs") val appPrefs: Map<String, Any?> = emptyMap(),
+    @JsonProperty("extension_repositories") val repositories: RepositoriesExport = RepositoriesExport(),
 )
 
 @JsonIgnoreProperties(ignoreUnknown = true)
@@ -39,6 +50,23 @@ data class WatchedExport(
     @JsonProperty("entries") val entries: List<WatchedStore.WatchedEntry> = emptyList(),
 )
 
+/**
+ * One extension repository the user added. Only the address and its label
+ * travel: the plugins installed from it are files, not data, and stay out of
+ * the backup.
+ */
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class RepositoryExport(
+    @JsonProperty("name") val name: String = "",
+    @JsonProperty("url") val url: String = "",
+    @JsonProperty("icon_url") val iconUrl: String? = null,
+)
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class RepositoriesExport(
+    @JsonProperty("entries") val entries: List<RepositoryExport> = emptyList(),
+)
+
 enum class ImportMode {
     MERGE,
     REPLACE,
@@ -56,21 +84,27 @@ data class ImportSummary(
     val watched: ImportSectionSummary,
     val searchHistory: ImportSectionSummary,
     val appPrefs: ImportSectionSummary,
+    val repositories: ImportSectionSummary,
 ) {
     val totalIncoming: Int
         get() = favorites.incomingCount + watchlist.incomingCount + history.incomingCount +
-            watched.incomingCount + searchHistory.incomingCount + appPrefs.incomingCount
+            watched.incomingCount + searchHistory.incomingCount + appPrefs.incomingCount +
+            repositories.incomingCount
 
     val totalOverwritten: Int
         get() = favorites.overwriteCount + watchlist.overwriteCount + history.overwriteCount +
-            watched.overwriteCount + searchHistory.overwriteCount + appPrefs.overwriteCount
+            watched.overwriteCount + searchHistory.overwriteCount + appPrefs.overwriteCount +
+            repositories.overwriteCount
 }
 
 /** Pure merge logic and validation for DataExport documents. */
 object DataExportLogic {
     fun validateVersion(version: Int) {
-        if (version != DATA_EXPORT_VERSION) {
-            throw IllegalArgumentException("Unsupported backup version: $version (expected $DATA_EXPORT_VERSION)")
+        if (version < MIN_SUPPORTED_EXPORT_VERSION || version > DATA_EXPORT_VERSION) {
+            throw IllegalArgumentException(
+                "Unsupported backup version: $version " +
+                    "(supported $MIN_SUPPORTED_EXPORT_VERSION..$DATA_EXPORT_VERSION)"
+            )
         }
     }
 
@@ -148,6 +182,29 @@ object DataExportLogic {
         return WatchedExport(entries = map.values.sortedByDescending { it.watchedAt })
     }
 
+    /**
+     * Union by address. A repository the device already has keeps its own
+     * label and icon, because that is what the user sees on the extensions
+     * screen today; an address the device does not have is added as it is in
+     * the file.
+     */
+    fun mergeRepositories(
+        target: RepositoriesExport,
+        source: RepositoriesExport,
+    ): RepositoriesExport {
+        val byUrl = LinkedHashMap<String, RepositoryExport>()
+        for (entry in target.entries) {
+            val url = entry.url.trim()
+            if (url.isNotEmpty()) byUrl[url] = entry.copy(url = url)
+        }
+        for (entry in source.entries) {
+            val url = entry.url.trim()
+            if (url.isEmpty() || byUrl.containsKey(url)) continue
+            byUrl[url] = entry.copy(url = url)
+        }
+        return RepositoriesExport(entries = byUrl.values.toList())
+    }
+
     fun mergeSearchHistory(
         target: List<String>,
         source: List<String>,
@@ -188,6 +245,7 @@ object DataExportLogic {
             watched = mergeWatched(target.watched, source.watched),
             searchHistory = mergeSearchHistory(target.searchHistory, source.searchHistory),
             appPrefs = mergePrefs(target.appPrefs, source.appPrefs),
+            repositories = mergeRepositories(target.repositories, source.repositories),
         )
     }
 
@@ -224,6 +282,15 @@ object DataExportLogic {
         val sourcePrefKeys = source.appPrefs.filter { (k, _) -> AppPrefs.isExportablePrefKey(k) }.keys.toList()
         val prefSummary = computeSection(targetPrefKeys, sourcePrefKeys)
 
+        val targetRepoUrls = target.repositories.entries
+            .map { it.url.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        val sourceRepoUrls = source.repositories.entries
+            .map { it.url.trim() }
+            .filter { it.isNotEmpty() }
+        val repoSummary = computeSection(targetRepoUrls, sourceRepoUrls)
+
         return ImportSummary(
             favorites = favSummary,
             watchlist = watchlistSummary,
@@ -231,6 +298,7 @@ object DataExportLogic {
             watched = watchedSummary,
             searchHistory = searchSummary,
             appPrefs = prefSummary,
+            repositories = repoSummary,
         )
     }
 }
@@ -255,6 +323,11 @@ object DataExportManager {
             ),
             searchHistory = SearchHistoryStore.current(context),
             appPrefs = AppPrefs.getExportablePrefs(context),
+            repositories = RepositoriesExport(
+                entries = PluginManager.getRepositories(context).map { repo ->
+                    RepositoryExport(name = repo.name, url = repo.url, iconUrl = repo.iconUrl)
+                },
+            ),
         )
     }
 
@@ -273,33 +346,67 @@ object DataExportManager {
         DataExportLogic.parseAndValidate(json)
     }
 
+    /**
+     * Applies an already-parsed backup. The file itself is validated before
+     * this runs, so a malformed or unsupported file never reaches storage.
+     * What is left is a write that fails halfway: every section is written
+     * here, and if any of them throws, the snapshot taken at the start is put
+     * back so the device is not left holding half of the file.
+     *
+     * A process death in the middle of this cannot be undone here; that would
+     * need a recovery pass at the next start, which this build does not have.
+     */
     fun applyImport(context: Context, mode: ImportMode, imported: DataExport) {
+        val current = createExport(context)
         val dataToApply = when (mode) {
-            ImportMode.MERGE -> {
-                val current = createExport(context)
-                DataExportLogic.merge(current, imported)
+            ImportMode.MERGE -> DataExportLogic.merge(current, imported)
+            ImportMode.REPLACE -> {
+                // A version 1 file has no repository section at all. Replacing
+                // with one must not be read as "delete every repository".
+                if (imported.version >= DATA_EXPORT_VERSION) {
+                    imported
+                } else {
+                    imported.copy(repositories = current.repositories)
+                }
             }
-            ImportMode.REPLACE -> imported
         }
 
+        try {
+            restoreAll(context, dataToApply, replace = (mode == ImportMode.REPLACE))
+        } catch (t: Throwable) {
+            runCatching { restoreAll(context, current, replace = true) }
+            throw t
+        }
+    }
+
+    /** Writes every section of [data]. Kept apart so a failed import can roll back. */
+    private fun restoreAll(context: Context, data: DataExport, replace: Boolean) {
         LibraryStore.restore(
             context = context,
-            favorites = dataToApply.library.favorites,
-            watchlist = dataToApply.library.watchlist,
+            favorites = data.library.favorites,
+            watchlist = data.library.watchlist,
         )
         FavoriteCategoryStore.restoreAll(
             context = context,
-            categories = dataToApply.library.favoriteCategories,
-            mappings = dataToApply.library.favoriteCategoryMappings,
-            replace = (mode == ImportMode.REPLACE),
+            categories = data.library.favoriteCategories,
+            mappings = data.library.favoriteCategoryMappings,
+            replace = replace,
         )
-        HistoryStore.restore(context, dataToApply.history.entries)
-        WatchedStore.restore(context, dataToApply.watched.entries)
-        SearchHistoryStore.restore(context, dataToApply.searchHistory)
+        HistoryStore.restore(context, data.history.entries)
+        WatchedStore.restore(context, data.watched.entries)
+        SearchHistoryStore.restore(context, data.searchHistory)
         AppPrefs.restorePrefs(
             context = context,
-            newPrefs = dataToApply.appPrefs,
-            replace = (mode == ImportMode.REPLACE),
+            newPrefs = data.appPrefs,
+            replace = replace,
         )
+        ExtensionStore.saveRepositories(
+            context = context,
+            repos = data.repositories.entries
+                .filter { it.url.isNotBlank() }
+                .map { RepositoryData(name = it.name, url = it.url, iconUrl = it.iconUrl) }
+                .distinctBy { it.url },
+        )
+        PluginManager.notifyRepositoriesChanged()
     }
 }

@@ -222,6 +222,13 @@ internal fun PrivacySettingsPage(onBack: () -> Unit) {
                     Text("• " + stringResource(R.string.data_import_section_watched, summary.watched.incomingCount, summary.watched.overwriteCount))
                     Text("• " + stringResource(R.string.data_import_section_search, summary.searchHistory.incomingCount))
                     Text("• " + stringResource(R.string.data_import_section_prefs, summary.appPrefs.incomingCount))
+                    Text(
+                        "• " + stringResource(
+                            R.string.data_import_section_repositories,
+                            summary.repositories.incomingCount,
+                            summary.repositories.overwriteCount,
+                        )
+                    )
                 }
             },
             confirmButton = {

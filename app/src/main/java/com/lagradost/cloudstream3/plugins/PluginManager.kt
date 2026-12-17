@@ -56,6 +56,9 @@ object PluginManager {
 
     fun getRepositories(context: Context): List<RepositoryData> = ExtensionStore.repositories(context)
 
+    /** After repositories are replaced wholesale (data import), so open screens reload. */
+    fun notifyRepositoriesChanged() = bump()
+
     fun isLoaded(filePath: String): Boolean = synchronized(plugins) { plugins.containsKey(filePath) }
 
     fun getPlugin(filePath: String): BasePlugin? = synchronized(plugins) { plugins[filePath] }

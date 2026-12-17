@@ -186,16 +186,21 @@ class DataExportTest {
     }
 
     @Test
-    fun versionMismatchThrowsError() {
-        // Higher version
+    fun supportedVersionsAreAcceptedAndOthersRejected() {
+        // Version 1 is a file from before repositories travelled in the backup.
+        DataExportLogic.validateVersion(1)
+        // Version 2 is what this build writes.
+        DataExportLogic.validateVersion(2)
+
+        // A version from the future must be refused rather than half-read.
         try {
-            DataExportLogic.validateVersion(2)
-            fail("Expected IllegalArgumentException for version 2")
+            DataExportLogic.validateVersion(3)
+            fail("Expected IllegalArgumentException for version 3")
         } catch (e: IllegalArgumentException) {
             assertTrue(e.message?.contains("Unsupported backup version") == true)
         }
 
-        // Version 0
+        // Version 0 was never written by any build.
         try {
             DataExportLogic.validateVersion(0)
             fail("Expected IllegalArgumentException for version 0")
@@ -203,23 +208,141 @@ class DataExportTest {
             assertTrue(e.message?.contains("Unsupported backup version") == true)
         }
 
-        // Merge with mismatch version in source throws
-        val target = DataExport(version = 1)
-        val invalidSource = DataExport(version = 2)
+        // Merge with an unsupported version in source throws
+        val target = DataExport(version = 2)
+        val invalidSource = DataExport(version = 3)
         try {
             DataExportLogic.merge(target, invalidSource)
-            fail("Expected IllegalArgumentException when merging source with version 2")
+            fail("Expected IllegalArgumentException when merging source with version 3")
         } catch (e: IllegalArgumentException) {
             assertTrue(e.message?.contains("Unsupported backup version") == true)
         }
 
-        // Parsing JSON with version mismatch throws
+        // Parsing JSON with an unsupported version throws
         val jsonVersion99 = """{ "version": 99, "exported_at": "2026-10-30T00:00:00Z" }"""
         try {
             DataExportLogic.parseAndValidate(jsonVersion99)
             fail("Expected IllegalArgumentException when parsing JSON with version 99")
         } catch (e: IllegalArgumentException) {
             assertTrue(e.message?.contains("Unsupported backup version") == true)
+        }
+    }
+
+    @Test
+    fun version1FileParsesWithNoRepositories() {
+        // Exactly what the previous build wrote: no extension_repositories key.
+        val json = """
+            {
+              "version": 1,
+              "exported_at": "2026-10-30T08:00:00Z",
+              "history": { "entries": [
+                {
+                  "key": "TestProvider|https://example.com/item/1",
+                  "apiName": "TestProvider",
+                  "url": "https://example.com/item/1",
+                  "title": "Old Backup Title",
+                  "type": "movie",
+                  "data": "data",
+                  "resumeKey": "TestProvider|https://example.com/item/1",
+                  "positionMs": 12345,
+                  "durationMs": 60000,
+                  "lastWatchedAt": 1700000000000
+                }
+              ] }
+            }
+        """.trimIndent()
+
+        val parsed = DataExportLogic.parseAndValidate(json)
+
+        assertEquals(1, parsed.version)
+        assertEquals(1, parsed.history.entries.size)
+        assertEquals("Old Backup Title", parsed.history.entries.first().title)
+        assertEquals(12345L, parsed.history.entries.first().positionMs)
+        assertTrue(parsed.repositories.entries.isEmpty())
+    }
+
+    @Test
+    fun repositoriesSurviveARoundTrip() {
+        val original = DataExport(
+            repositories = RepositoriesExport(
+                entries = listOf(
+                    RepositoryExport(
+                        name = "Main repo",
+                        url = "https://example.com/repo.json",
+                        iconUrl = "https://example.com/icon.png",
+                    ),
+                    RepositoryExport(name = "Second repo", url = "https://example.org/repo.json"),
+                ),
+            ),
+        )
+
+        val parsed = DataExportLogic.parseAndValidate(DataExportLogic.toJson(original))
+
+        assertEquals(DATA_EXPORT_VERSION, parsed.version)
+        assertEquals(2, parsed.repositories.entries.size)
+        val first = parsed.repositories.entries.first()
+        assertEquals("Main repo", first.name)
+        assertEquals("https://example.com/repo.json", first.url)
+        assertEquals("https://example.com/icon.png", first.iconUrl)
+        assertEquals(null, parsed.repositories.entries[1].iconUrl)
+    }
+
+    @Test
+    fun mergeRepositoriesKeepsTheDeviceCopyAndAddsNewOnes() {
+        val target = RepositoriesExport(
+            entries = listOf(
+                RepositoryExport(name = "Local label", url = "https://example.com/repo.json"),
+            ),
+        )
+        val source = RepositoriesExport(
+            entries = listOf(
+                // Same address, different label: the device keeps the one it shows.
+                RepositoryExport(name = "Backup label", url = "https://example.com/repo.json"),
+                // Whitespace around an address is not a different repository.
+                RepositoryExport(name = "New repo", url = "  https://example.net/repo.json  "),
+                // An entry with no address cannot be restored.
+                RepositoryExport(name = "Broken", url = "   "),
+            ),
+        )
+
+        val merged = DataExportLogic.mergeRepositories(target, source)
+
+        assertEquals(2, merged.entries.size)
+        assertEquals("Local label", merged.entries[0].name)
+        assertEquals("https://example.com/repo.json", merged.entries[0].url)
+        assertEquals("New repo", merged.entries[1].name)
+        assertEquals("https://example.net/repo.json", merged.entries[1].url)
+    }
+
+    @Test
+    fun repositoriesAreCountedInTheImportSummary() {
+        val target = DataExport(
+            repositories = RepositoriesExport(
+                entries = listOf(RepositoryExport(name = "One", url = "https://example.com/repo.json")),
+            ),
+        )
+        val source = DataExport(
+            repositories = RepositoriesExport(
+                entries = listOf(
+                    RepositoryExport(name = "One", url = "https://example.com/repo.json"),
+                    RepositoryExport(name = "Two", url = "https://example.net/repo.json"),
+                ),
+            ),
+        )
+
+        val summary = DataExportLogic.computeSummary(target, source)
+
+        assertEquals(2, summary.repositories.incomingCount)
+        assertEquals(1, summary.repositories.overwriteCount)
+    }
+
+    @Test
+    fun malformedJsonIsRejected() {
+        try {
+            DataExportLogic.parseAndValidate("{ this is not json")
+            fail("Expected a parse failure for malformed json")
+        } catch (e: Exception) {
+            assertFalse(e.message.isNullOrEmpty())
         }
     }
 
@@ -283,6 +406,11 @@ class DataExportTest {
             ),
             searchHistory = listOf("sci-fi", "anime"),
             appPrefs = mapOf("keep_screen_on" to true, "ui_style" to "glass"),
+            repositories = RepositoriesExport(
+                entries = listOf(
+                    RepositoryExport(name = "Roundtrip Repo", url = "https://example.com/repo.json"),
+                ),
+            ),
         )
 
         val json = DataExportLogic.toJson(original)
@@ -300,6 +428,9 @@ class DataExportTest {
         assertEquals(listOf("sci-fi", "anime"), parsed.searchHistory)
         assertEquals(true, parsed.appPrefs["keep_screen_on"])
         assertEquals("glass", parsed.appPrefs["ui_style"])
+        assertEquals(1, parsed.repositories.entries.size)
+        assertEquals("Roundtrip Repo", parsed.repositories.entries.first().name)
+        assertEquals("https://example.com/repo.json", parsed.repositories.entries.first().url)
     }
 
     @Test
@@ -318,6 +449,9 @@ class DataExportTest {
             ),
             searchHistory = listOf("query1"),
             appPrefs = mapOf("keep_screen_on" to true),
+            repositories = RepositoriesExport(
+                entries = listOf(RepositoryExport(name = "One", url = "https://example.com/repo.json")),
+            ),
         )
 
         val source = DataExport(
@@ -334,6 +468,12 @@ class DataExportTest {
             ),
             searchHistory = listOf("query1", "query2"),
             appPrefs = mapOf("keep_screen_on" to false, "ui_style" to "glass"),
+            repositories = RepositoriesExport(
+                entries = listOf(
+                    RepositoryExport(name = "One", url = "https://example.com/repo.json"),
+                    RepositoryExport(name = "Two", url = "https://example.net/repo.json"),
+                ),
+            ),
         )
 
         val summary = DataExportLogic.computeSummary(target, source)
@@ -362,8 +502,12 @@ class DataExportTest {
         assertEquals(2, summary.appPrefs.incomingCount)
         assertEquals(1, summary.appPrefs.overwriteCount)
 
-        assertEquals(9, summary.totalIncoming)
-        assertEquals(5, summary.totalOverwritten)
+        // Repositories: 2 incoming, 1 overwrite (example.com)
+        assertEquals(2, summary.repositories.incomingCount)
+        assertEquals(1, summary.repositories.overwriteCount)
+
+        assertEquals(11, summary.totalIncoming)
+        assertEquals(6, summary.totalOverwritten)
     }
 
     @Test
