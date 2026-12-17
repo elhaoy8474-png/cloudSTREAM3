@@ -6,6 +6,7 @@ plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose.compiler)
     alias(libs.plugins.kotlin.serialization)
+    alias(libs.plugins.google.services)
 }
 
 val javaTarget = JvmTarget.fromTarget(libs.versions.jvmTarget.get())
@@ -23,8 +24,8 @@ android {
         // desugaring enabled below on anything older than API 33.
         minSdk = 26
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 23
-        versionName = "0.13.0"
+        versionCode = 24
+        versionName = "0.13.1"
         // Empty on forks that do not configure Supabase; the account page says so.
         buildConfigField("String", "SUPABASE_URL", "\"$supabaseUrl\"")
         buildConfigField("String", "SUPABASE_ANON_KEY", "\"$supabaseAnonKey\"")
@@ -127,6 +128,10 @@ dependencies {
     testImplementation(libs.ax.okhttp.mockwebserver4)
 
     coreLibraryDesugaring(libs.desugar.jdk.libs.nio) // NIO flavour needed by NewPipeExtractor
+
+    // ---- Broadcast announcements (FCM topic only; no token registry) ----
+    implementation(platform(libs.firebase.bom))
+    implementation(libs.firebase.messaging)
 
     // ---- The CloudStream engine (MainAPI, extractors, networking) ----
     implementation(project(":library"))

@@ -3,37 +3,61 @@ package com.kodastream.app.ui.settings
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.graphics.Bitmap
 import android.net.Uri
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AddPhotoAlternate
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -44,12 +68,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.kodastream.app.R
 import com.kodastream.app.data.AppPrefs
@@ -81,6 +120,9 @@ internal fun AccountSettingsPage(onBack: () -> Unit) {
 
     var name by remember { mutableStateOf(AppPrefs.profileName(context)) }
     var avatar by remember { mutableStateOf(AppPrefs.profileAvatar(context)) }
+    var banner by remember { mutableStateOf(AppPrefs.profileBanner(context)) }
+    var cropUri by remember { mutableStateOf<Uri?>(null) }
+    var bannerSize by remember { mutableStateOf(IntSize.Zero) }
     var account by remember { mutableStateOf(SupabaseAuth.account(context)) }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -88,6 +130,7 @@ internal fun AccountSettingsPage(onBack: () -> Unit) {
     var notice by remember { mutableStateOf<Int?>(null) }
     var error by remember { mutableStateOf<Int?>(null) }
     var choice by remember { mutableStateOf<AuthChoice?>(null) }
+    var createAccount by remember { mutableStateOf(false) }
     var confirmRestore by remember { mutableStateOf(false) }
     var lastSync by remember { mutableStateOf(SupabaseAuth.lastSync(context)) }
     var pendingEmail by remember { mutableStateOf<String?>(null) }
@@ -100,13 +143,20 @@ internal fun AccountSettingsPage(onBack: () -> Unit) {
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val path = withContext(Dispatchers.IO) { copyAvatar(context, uri) }
+                val path = withContext(Dispatchers.IO) { copyProfileImage(context, uri, "avatar") }
                 if (path != null) {
                     avatar = path
                     AppPrefs.setProfileAvatar(context, path)
                 }
             }
         }
+    }
+
+    val pickBanner = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        // The crop step decides what is stored, so hold the pick instead of copying it.
+        if (uri != null) cropUri = uri
     }
 
     suspend fun afterSignIn(guestFavorites: List<LibraryStore.LibraryItem>) {
@@ -338,45 +388,40 @@ internal fun AccountSettingsPage(onBack: () -> Unit) {
     ) {
         item {
             SettingsGroup(title = stringResource(R.string.account_profile)) {
-                AccountCard {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Avatar(
-                            path = avatar,
-                            onClick = {
-                                pickAvatar.launch(
-                                    PickVisualMediaRequest(
-                                        ActivityResultContracts.PickVisualMedia.ImageOnly,
-                                    ),
-                                )
-                            },
+                ProfileCard(
+                    avatar = avatar,
+                    banner = banner,
+                    onPickPhoto = {
+                        pickAvatar.launch(
+                            PickVisualMediaRequest(
+                                ActivityResultContracts.PickVisualMedia.ImageOnly,
+                            ),
                         )
-                        Spacer(Modifier.width(16.dp))
-                        OutlinedTextField(
-                            value = name,
-                            onValueChange = {
-                                if (it.length <= 40) {
-                                    name = it
-                                    AppPrefs.setProfileName(context, it)
-                                }
-                            },
-                            label = { Text(stringResource(R.string.account_name)) },
-                            supportingText = { Text(stringResource(R.string.account_name_hint)) },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
+                    },
+                    onPickBanner = {
+                        pickBanner.launch(
+                            PickVisualMediaRequest(
+                                ActivityResultContracts.PickVisualMedia.ImageOnly,
+                            ),
                         )
-                    }
-                    TextButton(
-                        onClick = {
-                            pickAvatar.launch(
-                                PickVisualMediaRequest(
-                                    ActivityResultContracts.PickVisualMedia.ImageOnly,
-                                ),
-                            )
-                        },
-                    ) {
-                        Text(stringResource(R.string.account_change_photo))
-                    }
-                }
+                    },
+                    onRemoveBanner = {
+                        val path = banner
+                        banner = null
+                        AppPrefs.setProfileBanner(context, null)
+                        if (path != null) {
+                            scope.launch(Dispatchers.IO) { File(path).delete() }
+                        }
+                    },
+                    onBannerSize = { bannerSize = it },
+                    name = name,
+                    onNameChange = {
+                        if (it.length <= 40) {
+                            name = it
+                            AppPrefs.setProfileName(context, it)
+                        }
+                    },
+                )
             }
         }
 
@@ -397,73 +442,126 @@ internal fun AccountSettingsPage(onBack: () -> Unit) {
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        OutlinedTextField(
+                        AuthField(
                             value = code,
                             onValueChange = { value ->
                                 if (value.length <= 8 && value.all { it.isDigit() }) code = value
                             },
-                            label = { Text(stringResource(R.string.account_code)) },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.fillMaxWidth(),
+                            label = stringResource(R.string.account_code),
                             enabled = !busy && codeAttempts < MAX_CODE_ATTEMPTS,
+                            keyboardType = KeyboardType.Number,
+                            textStyle = MaterialTheme.typography.headlineSmall.copy(
+                                textAlign = TextAlign.Center,
+                                letterSpacing = 8.sp,
+                            ),
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = { verifyCode() },
-                                enabled = !busy && code.length >= 6 &&
-                                    codeAttempts < MAX_CODE_ATTEMPTS,
-                            ) {
-                                Text(stringResource(R.string.account_verify))
-                            }
+                        Button(
+                            onClick = { verifyCode() },
+                            enabled = !busy && code.length >= 6 &&
+                                codeAttempts < MAX_CODE_ATTEMPTS,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(56.dp),
+                        ) {
+                            Text(stringResource(R.string.account_verify))
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
                             TextButton(onClick = { resendCode() }, enabled = !busy) {
                                 Text(stringResource(R.string.account_resend))
                             }
-                        }
-                        TextButton(onClick = { cancelCode() }, enabled = !busy) {
-                            Text(stringResource(R.string.account_change_email))
+                            TextButton(onClick = { cancelCode() }, enabled = !busy) {
+                                Text(stringResource(R.string.account_change_email))
+                            }
                         }
                     } else if (account == null) {
-                        Text(
-                            text = stringResource(R.string.account_cloud_hint),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = stringResource(
+                                    if (createAccount) {
+                                        R.string.account_welcome_new
+                                    } else {
+                                        R.string.account_welcome_back
+                                    },
+                                ),
+                                style = MaterialTheme.typography.titleLarge,
+                                modifier = Modifier.semantics { heading() },
+                            )
+                            Text(
+                                text = stringResource(
+                                    if (createAccount) {
+                                        R.string.account_cloud_hint_new
+                                    } else {
+                                        R.string.account_cloud_hint
+                                    },
+                                ),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        val modes = listOf(
+                            R.string.account_sign_in to false,
+                            R.string.account_sign_up to true,
                         )
-                        OutlinedTextField(
+                        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                            modes.forEachIndexed { index, (label, isCreate) ->
+                                SegmentedButton(
+                                    selected = createAccount == isCreate,
+                                    onClick = {
+                                        createAccount = isCreate
+                                        notice = null
+                                        error = null
+                                    },
+                                    shape = SegmentedButtonDefaults.itemShape(index, modes.size),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(stringResource(label))
+                                }
+                            }
+                        }
+                        AuthField(
                             value = email,
                             onValueChange = { email = it },
-                            label = { Text(stringResource(R.string.account_email)) },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                            modifier = Modifier.fillMaxWidth(),
+                            label = stringResource(R.string.account_email),
                             enabled = !busy,
+                            keyboardType = KeyboardType.Email,
                         )
-                        OutlinedTextField(
+                        AuthField(
                             value = password,
                             onValueChange = { password = it },
-                            label = { Text(stringResource(R.string.account_password)) },
-                            supportingText = {
-                                Text(stringResource(R.string.account_password_hint))
-                            },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            modifier = Modifier.fillMaxWidth(),
+                            label = stringResource(R.string.account_password),
                             enabled = !busy,
+                            keyboardType = KeyboardType.Password,
+                            password = true,
+                            supporting = if (createAccount) {
+                                stringResource(R.string.account_password_hint)
+                            } else {
+                                null
+                            },
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = { submit(create = false) },
-                                enabled = !busy && email.contains('@') && password.isNotEmpty(),
-                            ) {
-                                Text(stringResource(R.string.account_sign_in))
-                            }
-                            TextButton(
-                                onClick = { submit(create = true) },
-                                enabled = !busy && email.contains('@') && password.length >= 10,
-                            ) {
-                                Text(stringResource(R.string.account_sign_up))
-                            }
+                        Button(
+                            onClick = { submit(create = createAccount) },
+                            enabled = !busy && email.trim().contains('@') &&
+                                (if (createAccount) {
+                                    password.length >= 10
+                                } else {
+                                    password.isNotEmpty()
+                                }),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(56.dp),
+                        ) {
+                            Text(
+                                stringResource(
+                                    if (createAccount) {
+                                        R.string.account_sign_up
+                                    } else {
+                                        R.string.account_sign_in
+                                    },
+                                ),
+                            )
                         }
                     } else {
                         Text(
@@ -500,30 +598,14 @@ internal fun AccountSettingsPage(onBack: () -> Unit) {
                             Text(stringResource(R.string.account_sign_out))
                         }
                     }
+                    notice?.let { StatusBanner(stringResource(it), error = false) }
+                    error?.let { StatusBanner(stringResource(it), error = true) }
                 }
             }
         }
 
         if (busy) {
             item { LinearProgressIndicator(modifier = Modifier.fillMaxWidth()) }
-        }
-        notice?.let { id ->
-            item {
-                Text(
-                    text = stringResource(id),
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                )
-            }
-        }
-        error?.let { id ->
-            item {
-                Text(
-                    text = stringResource(id),
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                )
-            }
         }
     }
 
@@ -575,12 +657,167 @@ internal fun AccountSettingsPage(onBack: () -> Unit) {
             },
         )
     }
+
+    cropUri?.let { uri ->
+        BannerCropDialog(
+            uri = uri,
+            aspect = if (bannerSize.height > 0) {
+                bannerSize.width.toFloat() / bannerSize.height
+            } else {
+                3f
+            },
+            onCancel = { cropUri = null },
+            onCropped = { bitmap ->
+                cropUri = null
+                scope.launch {
+                    val path = withContext(Dispatchers.IO) {
+                        saveBannerBitmap(context, bitmap)
+                    }
+                    if (path != null) {
+                        banner = path
+                        AppPrefs.setProfileBanner(context, path)
+                    }
+                }
+            },
+        )
+    }
 }
 
 private data class AuthChoice(
     val local: List<LibraryStore.LibraryItem>,
     val remote: List<LibraryStore.LibraryItem>,
 )
+
+/**
+ * Profile hero: the avatar on a sunburst, over a banner that is either the
+ * expressive shapes or a photo the user picked, with the name underneath.
+ */
+@Composable
+private fun ProfileCard(
+    avatar: String?,
+    banner: String?,
+    onPickPhoto: () -> Unit,
+    onPickBanner: () -> Unit,
+    onRemoveBanner: () -> Unit,
+    onBannerSize: (IntSize) -> Unit,
+    name: String,
+    onNameChange: (String) -> Unit,
+) {
+    val bannerFile = banner?.let { File(it) }?.takeIf { it.exists() }
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceBright,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(128.dp)
+                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                    .onSizeChanged(onBannerSize),
+            ) {
+                if (bannerFile != null) {
+                    AsyncImage(
+                        model = bannerFile,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    // Both shapes bleed past the card edge; the Surface clips them.
+                    BannerShape(
+                        shape = MaterialShapes.Flower.toShape(),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        size = 112.dp,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 48.dp, y = (-56).dp),
+                    )
+                    BannerShape(
+                        shape = MaterialShapes.Clover4Leaf.toShape(),
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        size = 64.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .offset(x = 24.dp),
+                    )
+                }
+                BannerShape(
+                    shape = MaterialShapes.Sunny.toShape(),
+                    color = MaterialTheme.colorScheme.primary,
+                    size = 104.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .offset(x = 8.dp, y = (-8).dp),
+                )
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (bannerFile != null) {
+                        FilledTonalIconButton(onClick = onRemoveBanner) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = stringResource(
+                                    R.string.account_banner_remove,
+                                ),
+                            )
+                        }
+                    }
+                    FilledIconButton(onClick = onPickBanner) {
+                        Icon(
+                            imageVector = if (bannerFile == null) {
+                                Icons.Rounded.AddPhotoAlternate
+                            } else {
+                                Icons.Rounded.Edit
+                            },
+                            contentDescription = stringResource(
+                                if (bannerFile == null) {
+                                    R.string.account_banner_add
+                                } else {
+                                    R.string.account_banner_change
+                                },
+                            ),
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(16.dp),
+                ) {
+                    Avatar(path = avatar, onClick = onPickPhoto)
+                }
+            }
+            AuthField(
+                value = name,
+                onValueChange = onNameChange,
+                label = stringResource(R.string.account_name),
+                supporting = stringResource(R.string.account_name_hint),
+                modifier = Modifier.padding(16.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun BannerShape(
+    shape: Shape,
+    color: Color,
+    size: Dp,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier
+            .size(size)
+            .clip(shape)
+            .background(color),
+    )
+}
 
 @Composable
 private fun AccountCard(content: @Composable ColumnScope.() -> Unit) {
@@ -590,35 +827,177 @@ private fun AccountCard(content: @Composable ColumnScope.() -> Unit) {
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier
+                .padding(16.dp)
+                // Switching between sign in, sign up and the code step changes the
+                // card's height; letting it flow keeps the shift from jumping.
+                .animateContentSize(
+                    animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+                ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             content = content,
         )
     }
 }
 
+/** Filled field whose corner relaxes open on focus, in the expressive form language. */
+@Composable
+private fun AuthField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    keyboardType: KeyboardType = KeyboardType.Text,
+    password: Boolean = false,
+    supporting: String? = null,
+    textStyle: TextStyle = MaterialTheme.typography.bodyLarge,
+) {
+    var revealed by remember { mutableStateOf(false) }
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val corner by animateDpAsState(
+        targetValue = if (focused) 20.dp else 12.dp,
+        animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+        label = "accountFieldCorner",
+    )
+    val supportingContent: (@Composable () -> Unit)? = if (supporting == null) {
+        null
+    } else {
+        { Text(supporting) }
+    }
+    val trailing: (@Composable () -> Unit)? = if (password) {
+        {
+            IconButton(onClick = { revealed = !revealed }) {
+                Icon(
+                    imageVector = if (revealed) {
+                        Icons.Rounded.VisibilityOff
+                    } else {
+                        Icons.Rounded.Visibility
+                    },
+                    contentDescription = stringResource(
+                        if (revealed) {
+                            R.string.account_hide_password
+                        } else {
+                            R.string.account_show_password
+                        },
+                    ),
+                )
+            }
+        }
+    } else {
+        null
+    }
+    TextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        supportingText = supportingContent,
+        trailingIcon = trailing,
+        singleLine = true,
+        enabled = enabled,
+        visualTransformation = if (password && !revealed) {
+            PasswordVisualTransformation()
+        } else {
+            VisualTransformation.None
+        },
+        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+        interactionSource = interaction,
+        shape = RoundedCornerShape(corner),
+        colors = TextFieldDefaults.colors(
+            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+            disabledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+            focusedIndicatorColor = MaterialTheme.colorScheme.primary,
+            unfocusedIndicatorColor = Color.Transparent,
+            disabledIndicatorColor = Color.Transparent,
+        ),
+        textStyle = textStyle,
+        modifier = modifier.fillMaxWidth(),
+    )
+}
+
+/** Inline result message: tonal for success, error container for failures. */
+@Composable
+private fun StatusBanner(text: String, error: Boolean) {
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = if (error) {
+            MaterialTheme.colorScheme.errorContainer
+        } else {
+            MaterialTheme.colorScheme.secondaryContainer
+        },
+        contentColor = if (error) {
+            MaterialTheme.colorScheme.onErrorContainer
+        } else {
+            MaterialTheme.colorScheme.onSecondaryContainer
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics { liveRegion = LiveRegionMode.Polite },
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = if (error) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp),
+            )
+            Text(text = text, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
+
 @Composable
 private fun Avatar(path: String?, onClick: () -> Unit) {
-    Box(
-        modifier = Modifier
-            .size(72.dp)
-            .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.secondaryContainer)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (path != null && File(path).exists()) {
-            AsyncImage(
-                model = File(path),
-                contentDescription = stringResource(R.string.account_photo),
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
+    // The cookie shape is the expressive avatar in the reference; the camera badge
+    // is the single affordance that the photo can be replaced.
+    val shape = MaterialShapes.Cookie12Sided.toShape()
+    val description = stringResource(R.string.account_change_photo)
+    Box(Modifier.size(88.dp)) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(shape)
+                .background(MaterialTheme.colorScheme.secondaryContainer)
+                .clickable(role = Role.Button, onClick = onClick)
+                .semantics { contentDescription = description },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (path != null && File(path).exists()) {
+                AsyncImage(
+                    model = File(path),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.Person,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(40.dp),
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .size(28.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.primary)
+                // Separates the badge from the sunburst it sits on.
+                .border(2.dp, MaterialTheme.colorScheme.surfaceContainer, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
             Icon(
-                imageVector = Icons.Rounded.Person,
-                contentDescription = stringResource(R.string.account_photo),
-                modifier = Modifier.size(36.dp),
+                imageVector = Icons.Rounded.PhotoCamera,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier.size(16.dp),
             )
         }
     }
@@ -640,13 +1019,24 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
-private fun copyAvatar(context: Context, uri: Uri): String? = runCatching {
+private fun copyProfileImage(context: Context, uri: Uri, prefix: String): String? = runCatching {
     val dir = File(context.filesDir, "profile").apply { mkdirs() }
-    dir.listFiles()?.forEach { it.delete() }
-    val target = File(dir, "avatar-${System.currentTimeMillis()}.jpg")
+    // Replace only the previous image of this kind, so avatar and banner coexist.
+    dir.listFiles()?.filter { it.name.startsWith(prefix) }?.forEach { it.delete() }
+    val target = File(dir, "$prefix-${System.currentTimeMillis()}.jpg")
     val input = context.contentResolver.openInputStream(uri) ?: return@runCatching null
     input.use { source ->
         target.outputStream().use { sink -> source.copyTo(sink) }
+    }
+    target.absolutePath
+}.getOrNull()
+
+private fun saveBannerBitmap(context: Context, bitmap: Bitmap): String? = runCatching {
+    val dir = File(context.filesDir, "profile").apply { mkdirs() }
+    dir.listFiles()?.filter { it.name.startsWith("banner") }?.forEach { it.delete() }
+    val target = File(dir, "banner-${System.currentTimeMillis()}.jpg")
+    target.outputStream().use { sink ->
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 90, sink)
     }
     target.absolutePath
 }.getOrNull()
