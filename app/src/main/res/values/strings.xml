@@ -1165,7 +1165,7 @@
     <string name="notifications_prompt_later">Not now</string>
     <string name="notifications_permission_needed">Allow notifications in system settings to turn this on.</string>
     <string name="settings_export_data">Export data</string>
-    <string name="settings_export_data_summary">Save library, history, and settings to a JSON file</string>
+    <string name="settings_export_data_summary">Save library, history, extension repositories and settings to a JSON file</string>
     <string name="settings_import_data">Import data</string>
     <string name="settings_import_data_summary">Restore data from a JSON backup file</string>
     <string name="data_export_success">Data exported successfully</string>
@@ -1182,6 +1182,7 @@
     <string name="data_import_section_watched">Watched: %1$d items (%2$d overwrite)</string>
     <string name="data_import_section_search">Search history: %1$d queries</string>
     <string name="data_import_section_prefs">Settings: %1$d preferences</string>
+    <string name="data_import_section_repositories">Extension repositories: %1$d (%2$d already present)</string>
     <string name="download_max_concurrent_summary">Higher values (like 3) may trigger server IP bans (HTTP 502) on some providers. Keep at 2 for safety.</string>
     <string name="fetching_season_links">Fetching links, please wait…</string>
     <string name="download_waiting_wifi">Waiting for Wi-Fi</string>
