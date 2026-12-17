@@ -170,7 +170,11 @@ fun LibraryScreen(
     LaunchedEffect(Unit) {
         AppEvents.pendingLibrarySection.collect { pending ->
             if (pending != null) {
-                section = LibrarySection.entries.firstOrNull { it.name == pending } ?: section
+                if (pending == LibrarySection.DOWNLOADS.name) {
+                    onOpenDownloads()
+                } else {
+                    section = LibrarySection.entries.firstOrNull { it.name == pending } ?: section
+                }
                 AppEvents.pendingLibrarySection.value = null
             }
         }
@@ -330,7 +334,15 @@ fun LibraryScreen(
                         LIBRARY_TABS.forEach { (tab, label) ->
                             FilterChip(
                                 selected = section == tab,
-                                onClick = { section = tab },
+                                onClick = {
+                                    // Downloads has its own screen now: it is the destination,
+                                    // not a tab inside the library.
+                                    if (tab == LibrarySection.DOWNLOADS) {
+                                        onOpenDownloads()
+                                    } else {
+                                        section = tab
+                                    }
+                                },
                                 label = {
                                     Text(
                                         text = stringResource(label),
@@ -430,16 +442,6 @@ fun LibraryScreen(
                     placeholder = stringResource(R.string.library_filter_hint),
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 )
-            }
-
-            if (section == LibrarySection.DOWNLOADS) {
-                DownloadsSection(
-                    contentPadding = contentPadding,
-                    onOpenItem = onOpenItem,
-                    onResume = onResume,
-                    onOpenDownloads = onOpenDownloads,
-                )
-                return@Column
             }
 
             when {
