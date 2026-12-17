@@ -23,37 +23,20 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
-      - name: Build unsigned release APK
-        run: ./gradlew :app:assembleRelease -Pkotlin.daemon.jvmargs=-Xmx4g --stacktrace
+      - name: Build debug APK
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug -Pkotlin.daemon.jvmargs=-Xmx4g --stacktrace
 
-      - name: Sign a phone-sized APK
+      - name: Collect the debug APK
         shell: bash
         run: |
           set -euo pipefail
-          BT=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -1)
-          echo "build-tools: $BT"
           mkdir -p dist
-          SRC=$(ls app/build/outputs/apk/release/*-unsigned.apk | head -1)
-          echo "source: $SRC"
-          cp "$SRC" dist/cloud3-test-unsigned.apk
-          # Drop the x86 emulator libraries: no phone needs them, and they are
-          # a third of the file.
-          if unzip -l dist/cloud3-test-unsigned.apk | grep -q "lib/x86"; then
-            zip -q -d dist/cloud3-test-unsigned.apk "lib/x86/*" "lib/x86_64/*"
-          fi
-          "$BT/zipalign" -f -p 4 dist/cloud3-test-unsigned.apk dist/cloud3-test-aligned.apk
-          keytool -genkeypair -v -keystore test.jks -storepass cloud3test -keypass cloud3test \
-            -alias cloud3test -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=cloud3 test build" > /dev/null 2>&1
-          "$BT/apksigner" sign --ks test.jks --ks-pass pass:cloud3test --key-pass pass:cloud3test \
-            --ks-key-alias cloud3test --out dist/cloud3-test.apk dist/cloud3-test-aligned.apk
-          "$BT/apksigner" verify --print-certs dist/cloud3-test.apk
-          rm -f dist/cloud3-test-unsigned.apk dist/cloud3-test-aligned.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/cloud3-debug.apk
           ls -l dist
           sha256sum dist/*.apk
 
       - uses: actions/upload-artifact@v4
         with:
           name: cloud3-test-apk
-          path: dist/cloud3-test.apk
+          path: dist/cloud3-debug.apk
           if-no-files-found: error

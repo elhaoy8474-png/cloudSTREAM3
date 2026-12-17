@@ -26,8 +26,6 @@ android {
         targetSdk = libs.versions.targetSdk.get().toInt()
         versionCode = 24
         versionName = "0.13.1"
-        // Phone-sized test build: one ABI only, so the APK is as small as it can be.
-        ndk { abiFilters += listOf("arm64-v8a") }
         // Empty on forks that do not configure Supabase; the account page says so.
         buildConfigField("String", "SUPABASE_URL", "\"$supabaseUrl\"")
         buildConfigField("String", "SUPABASE_ANON_KEY", "\"$supabaseAnonKey\"")
