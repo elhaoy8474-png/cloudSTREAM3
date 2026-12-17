@@ -46,6 +46,13 @@ android {
         }
     }
 
+    testOptions {
+        unitTests {
+            // Robolectric needs the merged resources to render a screen in a unit test.
+            isIncludeAndroidResources = true
+        }
+    }
+
     buildTypes {
         release {
             // Extensions (.cs3 files) are linked against the engine's class and
@@ -125,6 +132,9 @@ configurations.matching { it.name.contains("UnitTestRuntimeClasspath") }.configu
 
 dependencies {
     testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.ax.compose.ui.test.junit4)
+    debugImplementation(libs.ax.compose.ui.test.manifest)
     testImplementation(libs.ax.okhttp.mockwebserver4)
 
     coreLibraryDesugaring(libs.desugar.jdk.libs.nio) // NIO flavour needed by NewPipeExtractor

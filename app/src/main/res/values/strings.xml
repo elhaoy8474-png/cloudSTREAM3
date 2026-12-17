@@ -375,6 +375,10 @@
     <string name="download_eta">%1$s left</string>
     <string name="download_done">Downloaded</string>
     <string name="download_restarted_from_zero">Server cannot resume, restarting</string>
+    <string name="downloads_resume_all">Resume all</string>
+    <string name="downloads_pause_all">Pause all</string>
+    <string name="download_fraction">%1$d%%</string>
+    <string name="download_received">%1$s received</string>
     <string name="download_link_expired">Link expired, add it again</string>
     <string name="downloads_empty_title">No downloads yet</string>
     <string name="downloads_empty_hint">Download episodes and movies to watch them offline.</string>

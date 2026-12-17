@@ -384,6 +384,10 @@
     <string name="download_eta">باقي %1$s</string>
     <string name="download_done">تم التنزيل</string>
     <string name="download_restarted_from_zero">السيرفر لا يدعم الاستكمال، جارٍ البدء من جديد</string>
+    <string name="downloads_resume_all">استئناف الكل</string>
+    <string name="downloads_pause_all">إيقاف الكل</string>
+    <string name="download_fraction">%1$d%%</string>
+    <string name="download_received">تم استلام %1$s</string>
     <string name="download_link_expired">انتهت صلاحية الرابط، أضفه من جديد</string>
     <string name="downloads_empty_title">لا توجد تنزيلات بعد</string>
     <string name="downloads_empty_hint">نزّل الحلقات والأفلام لمشاهدتها دون اتصال.</string>
