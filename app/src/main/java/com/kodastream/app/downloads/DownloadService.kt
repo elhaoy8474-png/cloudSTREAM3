@@ -15,6 +15,8 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.kodastream.app.R
@@ -73,6 +75,9 @@ class DownloadService : Service() {
         /** Progress ticks are frequent; the notification only needs a few per minute. */
         private const val NOTIFICATION_MIN_INTERVAL_MS = 2_000L
 
+        /** One pump per burst: network callbacks arrive in flurries on a busy link. */
+        private const val PUMP_DEBOUNCE_MS = 250L
+
         const val ACTION_START = "com.kodastream.app.downloads.START"
         const val ACTION_PAUSE = "com.kodastream.app.downloads.PAUSE"
         const val ACTION_RESUME = "com.kodastream.app.downloads.RESUME"
@@ -100,43 +105,84 @@ class DownloadService : Service() {
     private val active = HashMap<String, Job>()
     private lateinit var notifications: NotificationManager
     private var lastNotificationAt = 0L
+    private var lastNotificationSignature: String? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallbackRegistered = false
+
+    // Pumps run here, never on the caller's thread: the network callback and the
+    // preference listener both fire on the main thread, and a pump reads
+    // connectivity, reads preferences and rebuilds the notification.
+    private var pumpThread: HandlerThread? = null
+    private var pumpHandler: Handler? = null
+    private val pumpLock = Any()
+    private var pumpQueued = false
+    private var pendingHasWifi: Boolean? = null
+    private var pendingNonNetwork = false
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             Log.d(TAG, "networkCallback.onAvailable: network=$network")
-            val wifiOnly = AppPrefs.downloadWifiOnly(this@DownloadService)
-            val caps = connectivityManager?.getNetworkCapabilities(network)
-            val hasWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-            if (shouldTriggerPumpOnNetworkEvent(wifiOnly, hasWifi)) {
-                pump()
-            }
+            requestPump()
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            // Only the capability flag is read here: the pump thread decides what to do
+            // with it, so a flap on the link does not put work on the main thread.
             val hasWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-            Log.d(
-                TAG,
-                "networkCallback.onCapabilitiesChanged: hasWifi=$hasWifi",
-            )
-            val wifiOnly = AppPrefs.downloadWifiOnly(this@DownloadService)
-            if (shouldTriggerPumpOnNetworkEvent(wifiOnly, hasWifi)) {
-                pump()
-            }
+            requestPump(hasWifi = hasWifi)
         }
 
         override fun onLost(network: Network) {
             Log.d(TAG, "networkCallback.onLost: network=$network")
-            pump()
+            requestPump(always = true)
         }
     }
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == AppPrefs.KEY_DL_WIFI || key == AppPrefs.KEY_DL_MAX) {
-            Log.d(TAG, "prefListener changed key=$key -> triggering pump()")
-            pump()
+            Log.d(TAG, "prefListener changed key=$key -> requesting a pump")
+            requestPump()
         }
+    }
+
+    /**
+     * Coalesces every pump request into one run on the pump thread. Triggers arrive in
+     * bursts (capability changes especially), so one pump per burst is all that is needed.
+     * [hasWifi] carries a network event's transport so the Wi-Fi-only rule can be applied
+     * on the pump thread instead of here.
+     */
+    private fun requestPump(hasWifi: Boolean? = null, always: Boolean = false) {
+        val handler = pumpHandler
+        if (handler == null) {
+            pump()
+            return
+        }
+        synchronized(pumpLock) {
+            if (hasWifi != null) pendingHasWifi = hasWifi
+            if (hasWifi == null || always) pendingNonNetwork = true
+            if (pumpQueued) return
+            pumpQueued = true
+        }
+        handler.postDelayed({ runCoalescedPump() }, PUMP_DEBOUNCE_MS)
+    }
+
+    private fun runCoalescedPump() {
+        var hasWifi: Boolean? = null
+        var nonNetwork = false
+        synchronized(pumpLock) {
+            pumpQueued = false
+            hasWifi = pendingHasWifi
+            nonNetwork = pendingNonNetwork
+            pendingHasWifi = null
+            pendingNonNetwork = false
+        }
+        // Unchanged rule: with Wi-Fi-only on, a mobile-data event is not a reason to pump.
+        if (!nonNetwork && hasWifi != null &&
+            !shouldTriggerPumpOnNetworkEvent(AppPrefs.downloadWifiOnly(this), hasWifi)
+        ) {
+            return
+        }
+        pump()
     }
 
     /**
@@ -184,6 +230,9 @@ class DownloadService : Service() {
         promote()
 
         connectivityManager = getSystemService(ConnectivityManager::class.java)
+        val thread = HandlerThread("downloads-pump").apply { start() }
+        pumpThread = thread
+        pumpHandler = Handler(thread.looper)
         try {
             connectivityManager?.registerDefaultNetworkCallback(networkCallback)
             networkCallbackRegistered = true
@@ -213,14 +262,14 @@ class DownloadService : Service() {
                     val job = synchronized(active) { active.remove(id) }
                     job?.cancel()
                 }
-                pump()
+                requestPump()
             }
 
             ACTION_RESUME -> {
                 id?.let {
                     DownloadStore.updateState(this, it, DownloadStore.STATE_QUEUED)
                 }
-                pump()
+                requestPump()
             }
 
             ACTION_CANCEL -> {
@@ -233,14 +282,14 @@ class DownloadService : Service() {
                     }
                     DownloadStore.remove(this, id)
                 }
-                pump()
+                requestPump()
             }
 
             ACTION_RETRY -> {
                 id?.let {
                     DownloadStore.updateState(this, it, DownloadStore.STATE_QUEUED)
                 }
-                pump()
+                requestPump()
             }
 
             ACTION_PAUSE_ALL -> {
@@ -253,7 +302,7 @@ class DownloadService : Service() {
                 DownloadStore.current(this)
                     .filter { it.state == DownloadStore.STATE_DOWNLOADING || it.state == DownloadStore.STATE_QUEUED }
                     .forEach { DownloadStore.updateState(this, it.id, DownloadStore.STATE_PAUSED) }
-                pump()
+                requestPump()
             }
 
             ACTION_CANCEL_ALL -> {
@@ -270,12 +319,12 @@ class DownloadService : Service() {
                         DownloadLocations.delete(this, d.posterUri)
                         DownloadStore.remove(this, d.id)
                     }
-                pump()
+                requestPump()
             }
 
             // START and a sticky restart both fall through to the pump, which
             // re-adopts records left "downloading" by a killed service.
-            else -> pump()
+            else -> requestPump()
         }
         return START_STICKY
     }
@@ -290,6 +339,10 @@ class DownloadService : Service() {
             }
             networkCallbackRegistered = false
         }
+        pumpHandler?.removeCallbacksAndMessages(null)
+        pumpHandler = null
+        pumpThread?.quitSafely()
+        pumpThread = null
         scope.cancel()
         super.onDestroy()
     }
@@ -367,7 +420,7 @@ class DownloadService : Service() {
                             synchronized(active) {
                                 active.remove(download.id)
                             }
-                            pump()
+                            requestPump()
                         }
                     }
                 }
@@ -1389,12 +1442,33 @@ class DownloadService : Service() {
     }
 
     private fun updateNotification() {
+        // Pumps run whether or not the visible state moved, so the notification is only
+        // rebuilt when what it says actually changes.
+        val signature = notificationSignature()
+        if (signature == lastNotificationSignature) return
+        lastNotificationSignature = signature
         lastNotificationAt = System.currentTimeMillis()
         try {
             notifications.notify(NOTIFICATION_ID, buildNotification())
         } catch (_: SecurityException) {
             // POST_NOTIFICATIONS denied: the work continues, unseen.
         }
+    }
+
+    /** What the notification would say right now, cheap enough to compute on every pump. */
+    private fun notificationSignature(): String {
+        val all = DownloadStore.current(this)
+        val running = all.filter { it.state == DownloadStore.STATE_DOWNLOADING }
+        val queued = all.count { it.state == DownloadStore.STATE_QUEUED }
+        val state = resolveDownloadNotificationState(
+            hasRunning = running.isNotEmpty(),
+            hasQueued = queued > 0,
+            wifiOnly = AppPrefs.downloadWifiOnly(this),
+            onWifi = isOnWifi(),
+        )
+        val first = running.firstOrNull() ?: all.firstOrNull { it.state == DownloadStore.STATE_QUEUED }
+        val percent = first?.progressFraction?.takeIf { it >= 0f }?.let { (it * 100).toInt() } ?: -1
+        return "$state|${running.size}|$queued|${first?.id}|$percent"
     }
 }
 
