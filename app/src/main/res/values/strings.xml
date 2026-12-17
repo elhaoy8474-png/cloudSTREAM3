@@ -1189,7 +1189,7 @@
     <string name="downloads_open_screen">All downloads</string>
     <string name="downloads_tab_active">Active (%1$d)</string>
     <string name="downloads_tab_completed">Completed (%1$d)</string>
-    <string name="downloads_group_line">%1$d of %2$d · %3$s</string>
+    <string name="downloads_group_line">%1$d episodes · %2$s</string>
     <string name="downloads_select">Select</string>
     <string name="downloads_selection_count">%1$d selected</string>
     <string name="downloads_bulk_pause">Pause selected</string>

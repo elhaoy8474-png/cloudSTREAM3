@@ -550,7 +550,7 @@ private fun SeriesCard(
                     val size = Formatter.formatFileSize(context, group.totalBytes)
                     val season = group.items.firstOrNull { it.season != null }?.season
                     val line = if (season != null && group.size > 1) {
-                        stringResource(R.string.downloads_group_line, group.doneCount, group.size, size)
+                        stringResource(R.string.downloads_group_line, group.size, size)
                     } else {
                         size
                     }
@@ -612,7 +612,13 @@ private fun SeriesCard(
                         )
                     }
 
-                    if (!selecting) {
+                    val canPause = group.items.any {
+                        it.state == DownloadStore.STATE_DOWNLOADING || it.state == DownloadStore.STATE_QUEUED
+                    }
+                    val canResume = group.items.any {
+                        it.state == DownloadStore.STATE_PAUSED || it.state == DownloadStore.STATE_FAILED
+                    }
+                    if (!selecting && (canPause || canResume)) {
                         HorizontalDivider(
                             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
                         )
@@ -622,20 +628,24 @@ private fun SeriesCard(
                                 .padding(horizontal = 8.dp, vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            TextButton(onClick = onPauseAll) {
-                                Text(
-                                    text = stringResource(R.string.downloads_pause_all),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                            if (canPause) {
+                                TextButton(onClick = onPauseAll) {
+                                    Text(
+                                        text = stringResource(R.string.downloads_pause_all),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                             Spacer(Modifier.weight(1f))
-                            TextButton(onClick = onResumeAll) {
-                                Text(
-                                    text = stringResource(R.string.downloads_resume_all),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.secondary,
-                                )
+                            if (canResume) {
+                                TextButton(onClick = onResumeAll) {
+                                    Text(
+                                        text = stringResource(R.string.downloads_resume_all),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                    )
+                                }
                             }
                         }
                     }

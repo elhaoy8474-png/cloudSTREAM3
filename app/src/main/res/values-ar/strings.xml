@@ -1081,7 +1081,7 @@
     <string name="downloads_open_screen">كل التنزيلات</string>
     <string name="downloads_tab_active">نشط (%1$d)</string>
     <string name="downloads_tab_completed">مكتمل (%1$d)</string>
-    <string name="downloads_group_line">%1$d من %2$d · %3$s</string>
+    <string name="downloads_group_line">%1$d حلقات • %2$s</string>
     <string name="downloads_select">تحديد</string>
     <string name="downloads_selection_count">تم تحديد %1$d</string>
     <string name="downloads_bulk_pause">إيقاف المحدد</string>
