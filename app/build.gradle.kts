@@ -26,6 +26,8 @@ android {
         targetSdk = libs.versions.targetSdk.get().toInt()
         versionCode = 24
         versionName = "0.13.1"
+        // Phone-sized test build: one ABI only, so the APK is as small as it can be.
+        ndk { abiFilters += listOf("arm64-v8a") }
         // Empty on forks that do not configure Supabase; the account page says so.
         buildConfigField("String", "SUPABASE_URL", "\"$supabaseUrl\"")
         buildConfigField("String", "SUPABASE_ANON_KEY", "\"$supabaseAnonKey\"")
@@ -53,9 +55,6 @@ android {
             // stays OFF (CloudStream itself ships the same way).
             isMinifyEnabled = false
             isShrinkResources = false
-            // Test builds install next to the real app instead of replacing it.
-            applicationIdSuffix = ".dev"
-            versionNameSuffix = "-dev"
             if (releaseKeystore != null) {
                 signingConfig = signingConfigs.getByName("release")
             }

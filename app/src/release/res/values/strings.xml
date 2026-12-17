@@ -1,5 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <!-- Only this one string is overridden for test builds: the launcher name. -->
-    <string name="app_name">cloud3 dev</string>
-</resources>
