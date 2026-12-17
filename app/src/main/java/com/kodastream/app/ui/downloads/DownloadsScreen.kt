@@ -89,6 +89,7 @@ import com.kodastream.app.ui.components.EmptyBox
 import com.kodastream.app.ui.components.RemoteImage
 import com.kodastream.app.ui.library.formatEtaSeconds
 import com.kodastream.app.ui.library.resolveDownloadErrorLabel
+import java.util.Locale
 
 /**
  * The accent is the theme's own secondary (violet in the dark palette) so the
@@ -529,9 +530,11 @@ private fun SeriesCard(
                         onCheckedChange = { checked -> onSelectGroup(checked) },
                     )
                 }
+                val complete = group.progress >= 0.999f
                 ProgressRing(
                     progress = group.progress,
-                    label = "${(group.progress * 100).toInt()}%",
+                    label = String.format(Locale.getDefault(), "%d%%", (group.progress * 100).toInt()),
+                    accent = if (complete) SuccessGreen else MaterialTheme.colorScheme.secondary,
                 )
                 Column(
                     modifier = Modifier.weight(1f),
@@ -577,7 +580,7 @@ private fun SeriesCard(
                                 .fillMaxWidth(fill)
                                 .height(6.dp)
                                 .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.secondary),
+                                .background(if (complete) SuccessGreen else MaterialTheme.colorScheme.secondary),
                         )
                     }
                 }
@@ -676,7 +679,7 @@ private fun StateChips(items: List<Download>) {
                             .background(color),
                     )
                     Text(
-                        text = "$value",
+                        text = String.format(Locale.getDefault(), "%d", value),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -691,14 +694,18 @@ private fun StateChips(items: List<Download>) {
  * running download moves the ring instead of snapping it.
  */
 @Composable
-private fun ProgressRing(progress: Float, label: String, size: Dp = 74.dp) {
+private fun ProgressRing(
+    progress: Float,
+    label: String,
+    size: Dp = 74.dp,
+    accent: Color = MaterialTheme.colorScheme.secondary,
+) {
     val animated by animateFloatAsState(
         targetValue = progress.coerceIn(0f, 1f),
         animationSpec = tween(600),
         label = "ringFill",
     )
     val track = MaterialTheme.colorScheme.surfaceContainerHighest
-    val accent = MaterialTheme.colorScheme.secondary
     Box(contentAlignment = Alignment.Center, modifier = Modifier.size(size)) {
         if (animated > 0f) {
             Box(
