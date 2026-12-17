@@ -59,7 +59,7 @@ import com.kodastream.app.data.DetailsArgs
 import com.kodastream.app.data.DownloadLocations
 import com.kodastream.app.data.DownloadStore
 import com.kodastream.app.data.DownloadStore.Download
-import com.kodastream.app.data.HistoryEntry
+import com.kodastream.app.data.HistoryStore.HistoryEntry
 import com.kodastream.app.data.PlayerArgs
 import com.kodastream.app.downloads.DownloadService
 import com.kodastream.app.ui.components.EmptyBox
