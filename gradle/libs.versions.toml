@@ -72,6 +72,7 @@ axLifecycle = "2.9.4"
 axLifecycleViewModelCompose = "2.8.7"
 axComposeBom = "2026.09.00"
 axMaterial3 = "1.5.0-alpha29"
+mlkitTranslate = "17.0.3"
 axNavigationCompose = "2.8.5"
 axProfileInstaller = "1.4.1"
 axMedia3 = "1.9.3" # matches nextlib 1.9.3-0.12.0 and the ported CloudStream player
@@ -215,6 +216,7 @@ ax-compose-ui = { group = "androidx.compose.ui", name = "ui" }
 ax-compose-ui-graphics = { group = "androidx.compose.ui", name = "ui-graphics" }
 ax-compose-ui-tooling = { group = "androidx.compose.ui", name = "ui-tooling" }
 ax-compose-material3 = { group = "androidx.compose.material3", name = "material3", version.ref = "axMaterial3" }
+ax-mlkit-translate = { module = "com.google.mlkit:translate", version.ref = "mlkitTranslate" }
 ax-compose-icons-extended = { group = "androidx.compose.material", name = "material-icons-extended" }
 ax-navigation-compose = { group = "androidx.navigation", name = "navigation-compose", version.ref = "axNavigationCompose" }
 ax-profileinstaller = { group = "androidx.profileinstaller", name = "profileinstaller", version.ref = "axProfileInstaller" }

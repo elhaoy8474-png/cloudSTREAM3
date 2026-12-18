@@ -180,6 +180,8 @@ dependencies {
 
     // ---- Koda's UI stack: Compose + Material 3 Expressive ----
     implementation(libs.ax.core.ktx)
+    // On-device subtitle translation: no API key, no per-line cost.
+    implementation(libs.ax.mlkit.translate)
     implementation(libs.ax.documentfile) // SAF DocumentFile for the download location
     // Mihon's storage abstraction, so chapter downloads use the same SAF/file code paths.
     implementation(libs.unifile)

@@ -74,6 +74,8 @@ object AppPrefs {
     const val KEY_FX_PRESS = "fx_press"
     const val KEY_FX_GLOW = "fx_glow"
     const val KEY_FX_SOUND = "fx_sound"
+    const val KEY_SUBTITLE_TARGET_LANG = "subtitle_target_language"
+    const val DEFAULT_SUBTITLE_TARGET_LANG = "ar"
     private const val POSITION_PREFIX = "pos_"
     private const val DURATION_PREFIX = "dur_"
 
@@ -800,5 +802,21 @@ object AppPrefs {
             // by the end of the day.
             sound = prefs.getBoolean(KEY_FX_SOUND, false),
         )
+    }
+
+    private val _subtitleTargetLanguage = MutableStateFlow<String?>(null)
+
+    /** The language subtitles are translated into, as a flow so the player follows a change. */
+    val subtitleTargetLanguage: StateFlow<String?> = _subtitleTargetLanguage.asStateFlow()
+
+    fun subtitleTargetLanguage(context: Context): String =
+        _subtitleTargetLanguage.value
+            ?: prefs(context).getString(KEY_SUBTITLE_TARGET_LANG, null)
+                ?.also { _subtitleTargetLanguage.value = it }
+            ?: DEFAULT_SUBTITLE_TARGET_LANG
+
+    fun setSubtitleTargetLanguage(context: Context, tag: String) {
+        _subtitleTargetLanguage.value = tag
+        prefs(context).edit { putString(KEY_SUBTITLE_TARGET_LANG, tag) }
     }
 }

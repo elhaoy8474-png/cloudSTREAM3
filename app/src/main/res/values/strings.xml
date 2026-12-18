@@ -360,6 +360,16 @@
     <string name="cd_download_resume">Resume download</string>
     <string name="cd_download_cancel">Cancel download</string>
     <string name="cd_download_retry">Retry download</string>
+    <string name="subtitle_translated_track">%1$s (translated)</string>
+    <string name="subtitle_translate_action">Translate into %1$s</string>
+    <string name="subtitle_translate_progress">Translating… %1$d%%</string>
+    <string name="subtitle_translate_ready">Translated subtitle ready</string>
+    <string name="subtitle_translate_no_subtitles">No subtitles for this video, so there is nothing to translate</string>
+    <string name="subtitle_translate_source_failed">Could not download this subtitle</string>
+    <string name="subtitle_translate_unreadable">This subtitle file could not be read</string>
+    <string name="subtitle_translate_nothing">This subtitle has no text to translate</string>
+    <string name="subtitle_translate_failed">Translation failed</string>
+    <string name="subtitle_target_language">Subtitle translation language</string>
     <string name="cd_download_open_page">Open the episode page</string>
     <string name="cd_download_open_link">Open the original link in a browser</string>
     <string name="download_source_missing">This download has no page to open</string>
