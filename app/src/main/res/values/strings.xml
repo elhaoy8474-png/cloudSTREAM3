@@ -370,6 +370,7 @@
     <string name="subtitle_translate_nothing">This subtitle has no text to translate</string>
     <string name="subtitle_translate_failed">Translation failed</string>
     <string name="subtitle_target_language">Subtitle translation language</string>
+    <string name="subtitle_target_language_value">Translation language: %1$s</string>
     <string name="cd_download_open_page">Open the episode page</string>
     <string name="cd_download_open_link">Open the original link in a browser</string>
     <string name="download_source_missing">This download has no page to open</string>

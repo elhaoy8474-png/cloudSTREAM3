@@ -379,6 +379,7 @@
     <string name="subtitle_translate_nothing">لا يوجد نص في هذه الترجمة ليُترجم</string>
     <string name="subtitle_translate_failed">فشلت الترجمة</string>
     <string name="subtitle_target_language">لغة ترجمة الترجمة</string>
+    <string name="subtitle_target_language_value">لغة الترجمة: %1$s</string>
     <string name="cd_download_open_page">افتح صفحة الحلقة</string>
     <string name="cd_download_open_link">افتح الرابط الأصلي في المتصفح</string>
     <string name="download_source_missing">هذا التنزيل ليس له صفحة تُفتح</string>

@@ -43,6 +43,9 @@ import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
 import com.kodastream.app.ui.details.castToWebVideoCaster
 import com.kodastream.app.ui.player.openInExternalPlayer
+import com.kodastream.app.subtitles.SubtitleTranslationLanguages
+import com.kodastream.app.subtitles.SubtitleTranslationManager
+import com.kodastream.app.data.AppPrefs
 import com.kodastream.app.ui.player.OnlineSubtitle
 import com.kodastream.app.ui.player.OnlineSubtitlesHelper
 import com.kodastream.app.ui.player.SubtitleImport
@@ -230,6 +233,62 @@ class GeneratorPlayer : FullScreenPlayer() {
         super.playerStatusChanged()
         if (player.getIsPlaying()) {
             viewModel.forceClearCache = false
+        }
+    }
+
+    /**
+     * Translates the selected subtitle in the background and plays the result.
+     *
+     * Playback is never paused for this: the original track keeps running, the
+     * toast shows how far along the translation is, and the translated track
+     * is switched in only once the file is written.
+     */
+    private fun translateSubtitle(ctx: Context, source: SubtitleData, targetLanguage: String) {
+        val progress = Toast.makeText(
+            ctx,
+            ctx.getString(R.string.subtitle_translate_progress, 0),
+            Toast.LENGTH_SHORT
+        )
+        progress.show()
+        lifecycleScope.launch {
+            val outcome = SubtitleTranslationManager(ctx).translate(source, targetLanguage) { fraction ->
+                val percent = (fraction * 100f).toInt().coerceIn(0, 100)
+                progress.setText(ctx.getString(R.string.subtitle_translate_progress, percent))
+            }
+            progress.cancel()
+            when (outcome) {
+                is SubtitleTranslationManager.Outcome.Ready -> {
+                    viewModel.addSubtitles(setOf(outcome.track))
+                    setSubtitles(outcome.track, false)
+                    showToast(R.string.subtitle_translate_ready, Toast.LENGTH_SHORT)
+                }
+                is SubtitleTranslationManager.Outcome.Failed -> {
+                    showToast(outcome.reason.messageRes(), Toast.LENGTH_LONG)
+                }
+            }
+        }
+    }
+
+    private fun SubtitleTranslationManager.Failure.messageRes(): Int = when (this) {
+        SubtitleTranslationManager.Failure.SOURCE_UNAVAILABLE -> R.string.subtitle_translate_source_failed
+        SubtitleTranslationManager.Failure.UNREADABLE_FORMAT -> R.string.subtitle_translate_unreadable
+        SubtitleTranslationManager.Failure.NOTHING_TO_TRANSLATE -> R.string.subtitle_translate_nothing
+        SubtitleTranslationManager.Failure.TRANSLATION_FAILED -> R.string.subtitle_translate_failed
+    }
+
+    /** The target language, saved like the other player settings. */
+    private fun chooseSubtitleTranslationLanguage(ctx: Context) {
+        val tags = SubtitleTranslationLanguages.tags
+        val current = AppPrefs.subtitleTargetLanguage(ctx)
+        val names = tags.map { SubtitleTranslationLanguages.display(it) }
+        activity?.showDialog(
+            names,
+            tags.indexOf(current).coerceAtLeast(0),
+            ctx.getString(R.string.subtitle_target_language),
+            true,
+            {}
+        ) { index ->
+            tags.getOrNull(index)?.let { AppPrefs.setSubtitleTargetLanguage(ctx, it) }
         }
     }
 
@@ -715,6 +774,37 @@ class GeneratorPlayer : FullScreenPlayer() {
                     importSubtitle.launch(arrayOf("*/*"))
                 }
                 subtitleList.addFooterView(importSubsFooter, null, false)
+
+                // Translation lives beside the subtitle list, on the track that
+                // is already selected, and always names the language it will use.
+                val targetLanguage = AppPrefs.subtitleTargetLanguage(ctx)
+                val languageFooter = layoutInflater.inflate(
+                    R.layout.sort_bottom_footer_add_choice, null
+                ) as TextView
+                languageFooter.text = ctx.getString(
+                    R.string.subtitle_target_language_value,
+                    SubtitleTranslationLanguages.display(targetLanguage)
+                )
+                languageFooter.setOnClickListener {
+                    chooseSubtitleTranslationLanguage(ctx)
+                }
+                subtitleList.addFooterView(languageFooter, null, false)
+
+                currentSelectedSubtitles?.let { selectedForTranslation ->
+                    val translateFooter = layoutInflater.inflate(
+                        R.layout.sort_bottom_footer_add_choice, null
+                    ) as TextView
+                    translateFooter.text = ctx.getString(
+                        R.string.subtitle_translate_action,
+                        SubtitleTranslationLanguages.display(targetLanguage)
+                    )
+                    translateFooter.setOnClickListener {
+                        sourceDialog.dismissSafe(activity)
+                        selectSourceDialog = null
+                        translateSubtitle(ctx, selectedForTranslation, targetLanguage)
+                    }
+                    subtitleList.addFooterView(translateFooter, null, false)
+                }
 
                 subtitleList.adapter = subsArrayAdapter
                 subtitleList.choiceMode = AbsListView.CHOICE_MODE_SINGLE
