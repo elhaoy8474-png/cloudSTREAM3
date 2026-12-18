@@ -137,6 +137,7 @@ import androidx.core.text.HtmlCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.kodastream.app.R
+import com.kodastream.app.ui.fx.fxPress
 import com.kodastream.app.data.AppEvents
 import com.kodastream.app.data.AppPrefs
 import com.kodastream.app.data.CategoryResult
@@ -343,7 +344,7 @@ private fun TopBar(
             .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        FilledTonalIconButton(onClick = onBack) {
+        FilledTonalIconButton(onClick = onBack, modifier = Modifier.fxPress()) {
             Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.back))
         }
         Text(
@@ -358,7 +359,7 @@ private fun TopBar(
                 .graphicsLayer { alpha = barAlpha },
         )
         if (onOpenWebsite != null) {
-            FilledTonalIconButton(onClick = onOpenWebsite) {
+            FilledTonalIconButton(onClick = onOpenWebsite, modifier = Modifier.fxPress()) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
                     contentDescription = stringResource(R.string.cd_open_website),
@@ -369,7 +370,7 @@ private fun TopBar(
             Spacer(Modifier.width(8.dp))
         }
         if (onShare != null) {
-            FilledTonalIconButton(onClick = onShare) {
+            FilledTonalIconButton(onClick = onShare, modifier = Modifier.fxPress()) {
                 Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.cd_share))
             }
         } else if (onOpenWebsite == null) {
@@ -1595,7 +1596,8 @@ private fun PrimaryActions(
             contentPadding = PaddingValues(horizontal = 24.dp, vertical = 16.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 60.dp),
+                .heightIn(min = 60.dp)
+                .fxPress(),
         ) {
             Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(28.dp))
             Spacer(Modifier.width(10.dp))
@@ -1664,6 +1666,7 @@ private fun ActionTile(
         modifier = modifier
             .heightIn(min = 72.dp)
             .clip(MaterialTheme.shapes.medium)
+            .fxPress()
             .combinedClickable(onClick = tile.onClick, onLongClick = tile.onLongClick),
     ) {
         Column(

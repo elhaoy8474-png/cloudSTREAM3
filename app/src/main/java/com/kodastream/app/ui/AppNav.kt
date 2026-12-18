@@ -154,6 +154,7 @@ import com.kodastream.app.ui.manga.MangaStoresScreen
 import com.kodastream.app.ui.manga.SourcePreferencesScreen
 import com.kodastream.app.ui.player.PlayerActivity
 import com.kodastream.app.ui.search.SearchScreen
+import com.kodastream.app.ui.fx.fxPress
 import com.kodastream.app.ui.settings.AppIconScreen
 import com.kodastream.app.ui.settings.SettingsCategory
 import com.kodastream.app.ui.settings.SettingsCategoryScreen
@@ -1187,7 +1188,7 @@ private fun SideNavItem(
         shape = RoundedCornerShape(50),
         color = animatedContainerColor,
         contentColor = animatedContentColor,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().fxPress(),
     ) {
         Column(
             modifier = Modifier
@@ -1316,7 +1317,7 @@ private fun FloatingNavPill(
                         shape = CircleShape,
                         color = animatedContainerColor,
                         contentColor = animatedContentColor,
-                        modifier = Modifier.height(48.dp),
+                        modifier = Modifier.height(48.dp).fxPress(),
                     ) {
                         Row(
                             modifier = Modifier

@@ -13,7 +13,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -82,6 +81,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.kodastream.app.R
+import com.kodastream.app.ui.fx.fxPress
 import com.kodastream.app.data.DetailsArgs
 import com.kodastream.app.data.DownloadLocations
 import com.kodastream.app.data.DownloadStore
@@ -936,19 +936,10 @@ private fun RoundIcon(
 @Composable
 private fun Modifier.pressable(onClick: () -> Unit): Modifier {
     val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale = animateFloatAsState(
-        targetValue = if (pressed) 0.97f else 1f,
-        animationSpec = tween(120),
-        label = "pressScale",
-    )
-    // The animated value is read inside the layer block, so a press redraws the
-    // node instead of recomposing the card or row it sits in.
+    // The shared press effect, so this screen follows the same switches as the
+    // rest of the app instead of keeping its own copy of the animation.
     return this
-        .graphicsLayer {
-            scaleX = scale.value
-            scaleY = scale.value
-        }
+        .fxPress(scaleDown = 0.97f)
         .clickable(interactionSource = interaction, indication = null, onClick = onClick)
 }
 

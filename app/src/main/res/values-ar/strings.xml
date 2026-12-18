@@ -921,6 +921,16 @@
     <string name="settings_cat_statistics">إحصائيات المشاهدة</string>
     <string name="settings_cat_statistics_summary">وقت المشاهدة وما أنهيته</string>
     <string name="settings_cat_appearance_summary">السمة والألوان والتخطيط</string>
+    <string name="settings_fx">الحركة والصوت</string>
+    <string name="settings_cat_fx_summary">مؤثرات اللمس والإضاءة وصوت الأزرار</string>
+    <string name="fx_master">كل المؤثرات</string>
+    <string name="fx_master_summary">مفتاح واحد لكل ما في هذه الصفحة</string>
+    <string name="fx_press">مؤثرات الضغط</string>
+    <string name="fx_press_summary">البطاقات والأزرار تنضغط قليلًا تحت إصبعك</string>
+    <string name="fx_glow">إضاءة اللمس</string>
+    <string name="fx_glow_summary">ضوء خفيف يظهر مكان الضغط</string>
+    <string name="fx_sound">صوت الأزرار</string>
+    <string name="fx_sound_summary">صوت نقرة قصير. مطفأ افتراضيًا، وصامت دائمًا في الوضع الصامت أو الاهتزاز</string>
     <string name="settings_cat_downloads_summary">المكان والشبكة والحدود</string>
     <string name="settings_cat_privacy_summary">سجل المشاهدة وسجل البحث</string>
     <string name="settings_cat_extensions_summary">تحديث إضافات الفيديو</string>

@@ -39,6 +39,7 @@ import androidx.compose.material3.ToggleButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -50,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.kodastream.app.R
+import com.kodastream.app.ui.fx.fxPress
 
 /**
  * Hosts a full-width list whose content is centered at most [maxContentWidth]
@@ -197,7 +199,7 @@ internal fun NavigationRow(
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         },
-        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).fxPress(),
     ) {
         Text(title, fontWeight = FontWeight.SemiBold)
     }
@@ -213,11 +215,14 @@ internal fun SwitchRow(
     title: String,
     supporting: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     SegmentedListItem(
         checked = checked,
-        onCheckedChange = onCheckedChange,
+        // A row under a master switch that is off still shows its own choice,
+        // but a tap there must not change anything until the master is back on.
+        onCheckedChange = { value -> if (enabled) onCheckedChange(value) },
         shapes = ListItemDefaults.segmentedShapes(index = index, count = count),
         colors = settingsRowColors(),
         leadingContent = { RowIcon(icon) },
@@ -225,7 +230,11 @@ internal fun SwitchRow(
             Text(supporting, maxLines = 2)
         },
         trailingContent = { Switch(checked = checked, onCheckedChange = null) },
-        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .alpha(if (enabled) 1f else 0.45f)
+            .fxPress(sound = enabled),
     ) {
         Text(title, fontWeight = FontWeight.SemiBold)
     }
@@ -335,7 +344,7 @@ internal fun <T> ChoiceRow(
                 )
             }
         },
-        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).fxPress(),
     ) {
         Text(title, fontWeight = FontWeight.SemiBold)
     }

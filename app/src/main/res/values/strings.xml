@@ -1029,6 +1029,16 @@
     <string name="settings_cat_statistics">Watch statistics</string>
     <string name="settings_cat_statistics_summary">Time watched and what you finished</string>
     <string name="settings_cat_appearance_summary">Theme, colors and layout</string>
+    <string name="settings_fx">Motion &amp; sound</string>
+    <string name="settings_cat_fx_summary">Press effects, glow and the button sound</string>
+    <string name="fx_master">All effects</string>
+    <string name="fx_master_summary">One switch for everything on this page</string>
+    <string name="fx_press">Press effects</string>
+    <string name="fx_press_summary">Cards and buttons press in slightly under your finger</string>
+    <string name="fx_glow">Press glow</string>
+    <string name="fx_glow_summary">A soft light blooms where you press</string>
+    <string name="fx_sound">Button sound</string>
+    <string name="fx_sound_summary">A short tap sound. Off by default, and always silent in silent or vibrate mode</string>
     <string name="settings_cat_downloads_summary">Location, network and limits</string>
     <string name="settings_cat_privacy_summary">Watch history and search history</string>
     <string name="settings_cat_extensions_summary">Video extension updates</string>

@@ -6,6 +6,7 @@ import androidx.core.content.edit
 import androidx.core.os.LocaleListCompat
 import androidx.preference.PreferenceManager
 import com.kodastream.app.R
+import com.kodastream.app.fx.FxSettings
 import com.kodastream.app.manga.translate.TranslationProvider
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -69,6 +70,10 @@ object AppPrefs {
     private const val KEY_UPDATE_URL = "update_url"
     private const val KEY_UPDATE_NOTES = "update_notes"
     private const val KEY_UPDATE_ETAG = "update_etag"
+    const val KEY_FX_MASTER = "fx_master"
+    const val KEY_FX_PRESS = "fx_press"
+    const val KEY_FX_GLOW = "fx_glow"
+    const val KEY_FX_SOUND = "fx_sound"
     private const val POSITION_PREFIX = "pos_"
     private const val DURATION_PREFIX = "dur_"
 
@@ -761,5 +766,39 @@ object AppPrefs {
         prefs(context).edit {
             if (etag == null) remove(KEY_UPDATE_ETAG) else putString(KEY_UPDATE_ETAG, etag)
         }
+    }
+
+    private val _fx = MutableStateFlow<FxSettings?>(null)
+
+    /** The motion and sound switches, as a flow so every surface follows a change at once. */
+    val fx: StateFlow<FxSettings?> = _fx.asStateFlow()
+
+    /**
+     * The effects as they stand now. The first call reads them once; after that
+     * a tap costs a field read rather than a preferences lookup.
+     */
+    fun fx(context: Context): FxSettings =
+        _fx.value ?: readFx(context).also { _fx.value = it }
+
+    fun setFx(context: Context, value: FxSettings) {
+        _fx.value = value
+        prefs(context).edit {
+            putBoolean(KEY_FX_MASTER, value.master)
+            putBoolean(KEY_FX_PRESS, value.press)
+            putBoolean(KEY_FX_GLOW, value.glow)
+            putBoolean(KEY_FX_SOUND, value.sound)
+        }
+    }
+
+    private fun readFx(context: Context): FxSettings {
+        val prefs = prefs(context)
+        return FxSettings(
+            master = prefs.getBoolean(KEY_FX_MASTER, true),
+            press = prefs.getBoolean(KEY_FX_PRESS, true),
+            glow = prefs.getBoolean(KEY_FX_GLOW, true),
+            // Off by default: a sound on every tap is charming once and tiring
+            // by the end of the day.
+            sound = prefs.getBoolean(KEY_FX_SOUND, false),
+        )
     }
 }
