@@ -6,6 +6,7 @@ import androidx.core.content.edit
 import androidx.core.os.LocaleListCompat
 import androidx.preference.PreferenceManager
 import com.kodastream.app.R
+import com.kodastream.app.fx.FxSettings
 import com.kodastream.app.manga.translate.TranslationProvider
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -52,6 +53,7 @@ object AppPrefs {
     private const val KEY_DL_TREE = "download_tree_uri"
     const val KEY_DL_WIFI = "download_wifi_only"
     const val KEY_DL_MAX = "download_max_concurrent"
+    private const val KEY_DL_SEGMENTS = "download_segment_concurrency"
     private const val KEY_DL_SERVER = "download_last_server"
     private const val KEY_DL_FOLDERS_DONE = "download_folders_migrated"
     private const val KEY_EXTERNAL_MANAGER = "external_download_manager"
@@ -68,6 +70,12 @@ object AppPrefs {
     private const val KEY_UPDATE_URL = "update_url"
     private const val KEY_UPDATE_NOTES = "update_notes"
     private const val KEY_UPDATE_ETAG = "update_etag"
+    const val KEY_FX_MASTER = "fx_master"
+    const val KEY_FX_PRESS = "fx_press"
+    const val KEY_FX_GLOW = "fx_glow"
+    const val KEY_FX_SOUND = "fx_sound"
+    const val KEY_SUBTITLE_TARGET_LANG = "subtitle_target_language"
+    const val DEFAULT_SUBTITLE_TARGET_LANG = "ar"
     private const val POSITION_PREFIX = "pos_"
     private const val DURATION_PREFIX = "dur_"
 
@@ -514,6 +522,17 @@ object AppPrefs {
         prefs(context).edit { putInt(KEY_DL_MAX, value.coerceIn(1, 3)) }
     }
 
+    /**
+     * Parallel connections one download may use: HLS segments and direct-file
+     * pieces both read this. 1 is one connection at a time, the old behaviour.
+     */
+    fun downloadSegmentConcurrency(context: Context): Int =
+        prefs(context).getInt(KEY_DL_SEGMENTS, 4).coerceIn(1, 8)
+
+    fun setDownloadSegmentConcurrency(context: Context, value: Int) {
+        prefs(context).edit { putInt(KEY_DL_SEGMENTS, value.coerceIn(1, 8)) }
+    }
+
     /** True once the one-time move into per-title folders has run. */
     fun downloadsFolderMigrated(context: Context): Boolean =
         prefs(context).getBoolean(KEY_DL_FOLDERS_DONE, false)
@@ -749,5 +768,55 @@ object AppPrefs {
         prefs(context).edit {
             if (etag == null) remove(KEY_UPDATE_ETAG) else putString(KEY_UPDATE_ETAG, etag)
         }
+    }
+
+    private val _fx = MutableStateFlow<FxSettings?>(null)
+
+    /** The motion and sound switches, as a flow so every surface follows a change at once. */
+    val fx: StateFlow<FxSettings?> = _fx.asStateFlow()
+
+    /**
+     * The effects as they stand now. The first call reads them once; after that
+     * a tap costs a field read rather than a preferences lookup.
+     */
+    fun fx(context: Context): FxSettings =
+        _fx.value ?: readFx(context).also { _fx.value = it }
+
+    fun setFx(context: Context, value: FxSettings) {
+        _fx.value = value
+        prefs(context).edit {
+            putBoolean(KEY_FX_MASTER, value.master)
+            putBoolean(KEY_FX_PRESS, value.press)
+            putBoolean(KEY_FX_GLOW, value.glow)
+            putBoolean(KEY_FX_SOUND, value.sound)
+        }
+    }
+
+    private fun readFx(context: Context): FxSettings {
+        val prefs = prefs(context)
+        return FxSettings(
+            master = prefs.getBoolean(KEY_FX_MASTER, true),
+            press = prefs.getBoolean(KEY_FX_PRESS, true),
+            glow = prefs.getBoolean(KEY_FX_GLOW, true),
+            // Off by default: a sound on every tap is charming once and tiring
+            // by the end of the day.
+            sound = prefs.getBoolean(KEY_FX_SOUND, false),
+        )
+    }
+
+    private val _subtitleTargetLanguage = MutableStateFlow<String?>(null)
+
+    /** The language subtitles are translated into, as a flow so the player follows a change. */
+    val subtitleTargetLanguage: StateFlow<String?> = _subtitleTargetLanguage.asStateFlow()
+
+    fun subtitleTargetLanguage(context: Context): String =
+        _subtitleTargetLanguage.value
+            ?: prefs(context).getString(KEY_SUBTITLE_TARGET_LANG, null)
+                ?.also { _subtitleTargetLanguage.value = it }
+            ?: DEFAULT_SUBTITLE_TARGET_LANG
+
+    fun setSubtitleTargetLanguage(context: Context, tag: String) {
+        _subtitleTargetLanguage.value = tag
+        prefs(context).edit { putString(KEY_SUBTITLE_TARGET_LANG, tag) }
     }
 }

@@ -4,7 +4,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,7 +19,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.ui.graphics.Color
@@ -50,7 +48,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -70,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.kodastream.app.R
+import com.kodastream.app.ui.fx.fxPress
 import com.kodastream.app.data.AppPrefs
 import com.lagradost.cloudstream3.SearchResponse
 import kotlinx.coroutines.launch
@@ -196,22 +194,13 @@ fun PosterCard(
     val ratio = if (horizontal) 16f / 9f else 2f / 3f
     val hideTitle = rememberHidePosterTitles()
     val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.96f else 1f,
-        animationSpec = bouncySpring(),
-        label = "cardPress",
-    )
     var truncated by remember(name) { mutableStateOf(false) }
     val tooltipState = rememberTooltipState()
     val scope = rememberCoroutineScope()
     Surface(
         modifier = modifier
             .then(if (cardWidth != null) Modifier.width(cardWidth) else Modifier)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
+            .fxPress(scaleDown = 0.94f)
             .then(
                 if (selectionMode) {
                     Modifier.semantics { this.selected = selected }

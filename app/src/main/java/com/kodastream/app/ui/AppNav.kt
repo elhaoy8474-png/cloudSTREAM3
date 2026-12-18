@@ -136,6 +136,7 @@ import com.kodastream.app.ui.components.AnimatedBackground
 import com.kodastream.app.ui.components.softSpring
 import com.kodastream.app.ui.details.DetailsScreen
 import com.kodastream.app.ui.details.DetailsViewModel
+import com.kodastream.app.ui.downloads.DownloadsScreen
 import com.kodastream.app.ui.extensions.ExtensionsScreen
 import com.kodastream.app.ui.history.HistoryScreen
 import com.kodastream.app.ui.home.ExpandedHomeViewModel
@@ -153,6 +154,7 @@ import com.kodastream.app.ui.manga.MangaStoresScreen
 import com.kodastream.app.ui.manga.SourcePreferencesScreen
 import com.kodastream.app.ui.player.PlayerActivity
 import com.kodastream.app.ui.search.SearchScreen
+import com.kodastream.app.ui.fx.fxPress
 import com.kodastream.app.ui.settings.AppIconScreen
 import com.kodastream.app.ui.settings.SettingsCategory
 import com.kodastream.app.ui.settings.SettingsCategoryScreen
@@ -172,6 +174,7 @@ private object Routes {
     const val EXTENSIONS = "extensions"
     const val SETTINGS = "settings"
     const val SECTION = "section"
+    const val DOWNLOADS = "downloads"
     const val DETAILS = "details/{id}"
 }
 
@@ -641,6 +644,15 @@ private fun AppNavGraph(
         composable(Routes.LIBRARY) {
             LibraryScreen(
                 contentPadding = contentPadding,
+                onOpenItem = navController::openDetails,
+                onResume = { playerArgs -> openPlayer(playerArgs) },
+                onOpenDownloads = { navController.navigate(Routes.DOWNLOADS) },
+            )
+        }
+        composable(Routes.DOWNLOADS) {
+            DownloadsScreen(
+                contentPadding = contentPadding,
+                onBack = { navController.popBackStack() },
                 onOpenItem = navController::openDetails,
                 onResume = { playerArgs -> openPlayer(playerArgs) },
             )
@@ -1176,7 +1188,7 @@ private fun SideNavItem(
         shape = RoundedCornerShape(50),
         color = animatedContainerColor,
         contentColor = animatedContentColor,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().fxPress(),
     ) {
         Column(
             modifier = Modifier
@@ -1305,7 +1317,7 @@ private fun FloatingNavPill(
                         shape = CircleShape,
                         color = animatedContainerColor,
                         contentColor = animatedContentColor,
-                        modifier = Modifier.height(48.dp),
+                        modifier = Modifier.height(48.dp).fxPress(),
                     ) {
                         Row(
                             modifier = Modifier

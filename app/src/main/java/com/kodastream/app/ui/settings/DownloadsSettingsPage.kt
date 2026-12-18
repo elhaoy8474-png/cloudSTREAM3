@@ -25,6 +25,7 @@ internal fun DownloadsSettingsPage(onBack: () -> Unit) {
     val context = LocalContext.current
     var downloadWifiOnly by remember { mutableStateOf(AppPrefs.downloadWifiOnly(context)) }
     var downloadConcurrent by remember { mutableStateOf(AppPrefs.downloadMaxConcurrent(context)) }
+    var downloadSegments by remember { mutableStateOf(AppPrefs.downloadSegmentConcurrency(context)) }
     var downloadLocation by remember { mutableStateOf(DownloadLocations.readableLocation(context)) }
     var customFolder by remember { mutableStateOf(AppPrefs.downloadTreeUri(context) != null) }
 
@@ -44,7 +45,7 @@ internal fun DownloadsSettingsPage(onBack: () -> Unit) {
         onBack = onBack,
     ) {
         item(key = "downloads") {
-            val count = 3 + if (customFolder) 1 else 0
+            val count = 4 + if (customFolder) 1 else 0
             SettingsGroup(null) {
                 NavigationRow(
                     index = 0,
@@ -91,6 +92,20 @@ internal fun DownloadsSettingsPage(onBack: () -> Unit) {
                     onSelect = { value ->
                         AppPrefs.setDownloadMaxConcurrent(context, value)
                         downloadConcurrent = value
+                    },
+                )
+                ChoiceRow(
+                    index = if (customFolder) 4 else 3,
+                    count = count,
+                    icon = Icons.Rounded.Download,
+                    title = stringResource(R.string.download_segment_concurrency),
+                    supporting = stringResource(R.string.download_segment_concurrency_summary),
+                    options = listOf(1, 2, 3, 4, 5, 6, 7, 8),
+                    selected = downloadSegments,
+                    label = { it.toString() },
+                    onSelect = { value ->
+                        AppPrefs.setDownloadSegmentConcurrency(context, value)
+                        downloadSegments = value
                     },
                 )
             }

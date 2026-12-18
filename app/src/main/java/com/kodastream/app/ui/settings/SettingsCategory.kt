@@ -11,6 +11,7 @@ package com.kodastream.app.ui.settings
 enum class SettingsCategory(val id: String) {
     ACCOUNT("account"),
     APPEARANCE("appearance"),
+    FX("effects"),
     PLAYER("player"),
     DOWNLOADS("downloads"),
     PRIVACY("privacy"),
@@ -43,7 +44,7 @@ enum class SettingsCategory(val id: String) {
          */
         val clusters: List<List<SettingsCategory>> = listOf(
             listOf(ACCOUNT),
-            listOf(APPEARANCE, PLAYER, DOWNLOADS),
+            listOf(APPEARANCE, FX, PLAYER, DOWNLOADS),
             listOf(PRIVACY, STATISTICS),
             listOf(EXTENSIONS, MANGA),
             listOf(ABOUT),

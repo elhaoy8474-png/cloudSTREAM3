@@ -13,6 +13,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -41,6 +43,8 @@ import com.kodastream.app.engine.AppBootstrap
 import com.kodastream.app.push.Push
 import com.kodastream.app.ui.AppRoot
 import com.kodastream.app.ui.components.NotificationPrompt
+import com.kodastream.app.ui.fx.FxSound
+import com.kodastream.app.ui.fx.LocalFx
 import com.kodastream.app.ui.crash.CrashReportDialog
 import com.kodastream.app.ui.setup.SetupWizard
 import com.kodastream.app.ui.splash.SplashOverlay
@@ -118,54 +122,64 @@ class MainActivity : AppCompatActivity() {
                 amoledDark = themeViewModel.amoled,
                 paletteStyle = themeViewModel.style,
             ) {
-                val crashReport = remember { CrashRecorder.takePendingReport(this@MainActivity) }
-                var showCrash by remember { mutableStateOf(crashReport != null) }
-                if (crashReport != null && showCrash) {
-                    CrashReportDialog(
-                        text = crashReport,
-                        onDismiss = { showCrash = false },
-                        allowShare = true,
-                        allowDelete = false,
-                    )
-                }
-                Box(Modifier.fillMaxSize()) {
-                    if (setupDone) {
-                        AppRoot(themeViewModel)
-                        // The splash owns the screen; the update prompt waits.
-                        if (!showSplash) update?.let { available ->
-                            UpdateDialog(
-                                update = available,
-                                currentVersion = BuildConfig.VERSION_NAME,
-                                onUpdate = {
-                                    if (openLink(available.url)) {
-                                        updateViewModel.dismiss()
-                                    } else {
-                                        CommonActivity.showToast(R.string.update_link_failed)
-                                    }
-                                },
-                                onDonate = {
-                                    if (!openLink(DONATE_URL)) {
-                                        CommonActivity.showToast(R.string.update_link_failed)
-                                    }
-                                },
-                                onLater = updateViewModel::dismiss,
-                                onDontShowAgain = updateViewModel::skip,
-                            )
-                        }
-                        // One-time opt-in; the update dialog, when present, goes first.
-                        if (!showSplash && update == null) {
-                            NotificationPrompt()
-                        }
-                    } else {
-                        SetupWizard(themeViewModel) { language ->
-                            AppPrefs.setSetupDone(this@MainActivity, true)
-                            AppPrefs.setAppLanguage(this@MainActivity, language)
-                            AppPrefs.applyAppLanguage(this@MainActivity)
-                            setupDone = true
-                        }
+                // The effect switches, read once and handed down: a change in
+                // the settings page reaches every pressable surface at once.
+                val fxFlow by AppPrefs.fx.collectAsState(initial = AppPrefs.fx(this@MainActivity))
+                val fx = fxFlow ?: AppPrefs.fx(this@MainActivity)
+                // One SoundPool for the screen's lifetime, loaded before the
+                // first tap can need it and released when the screen goes.
+                LaunchedEffect(Unit) { FxSound.preload(this@MainActivity) }
+                DisposableEffect(Unit) { onDispose { FxSound.release() } }
+                CompositionLocalProvider(LocalFx provides fx) {
+                    val crashReport = remember { CrashRecorder.takePendingReport(this@MainActivity) }
+                    var showCrash by remember { mutableStateOf(crashReport != null) }
+                    if (crashReport != null && showCrash) {
+                        CrashReportDialog(
+                            text = crashReport,
+                            onDismiss = { showCrash = false },
+                            allowShare = true,
+                            allowDelete = false,
+                        )
                     }
-                    if (showSplash) {
-                        SplashOverlay(onDone = { showSplash = false })
+                    Box(Modifier.fillMaxSize()) {
+                        if (setupDone) {
+                            AppRoot(themeViewModel)
+                            // The splash owns the screen; the update prompt waits.
+                            if (!showSplash) update?.let { available ->
+                                UpdateDialog(
+                                    update = available,
+                                    currentVersion = BuildConfig.VERSION_NAME,
+                                    onUpdate = {
+                                        if (openLink(available.url)) {
+                                            updateViewModel.dismiss()
+                                        } else {
+                                            CommonActivity.showToast(R.string.update_link_failed)
+                                        }
+                                    },
+                                    onDonate = {
+                                        if (!openLink(DONATE_URL)) {
+                                            CommonActivity.showToast(R.string.update_link_failed)
+                                        }
+                                    },
+                                    onLater = updateViewModel::dismiss,
+                                    onDontShowAgain = updateViewModel::skip,
+                                )
+                            }
+                            // One-time opt-in; the update dialog, when present, goes first.
+                            if (!showSplash && update == null) {
+                                NotificationPrompt()
+                            }
+                        } else {
+                            SetupWizard(themeViewModel) { language ->
+                                AppPrefs.setSetupDone(this@MainActivity, true)
+                                AppPrefs.setAppLanguage(this@MainActivity, language)
+                                AppPrefs.applyAppLanguage(this@MainActivity)
+                                setupDone = true
+                            }
+                        }
+                        if (showSplash) {
+                            SplashOverlay(onDone = { showSplash = false })
+                        }
                     }
                 }
             }

@@ -76,4 +76,22 @@ class DownloadsSectionTest {
         val queued = queuedDownloads(listOf(dl1, dl2, dl3, dl4))
         assertEquals(listOf(dl1, dl4), queued)
     }
+
+    @Test
+    fun formatEtaSecondsUsesMinutesUnderAnHour() {
+        assertEquals("0:00", formatEtaSeconds(0L))
+        assertEquals("3:45", formatEtaSeconds(225L))
+        assertEquals("59:59", formatEtaSeconds(3599L))
+    }
+
+    @Test
+    fun formatEtaSecondsAddsHoursAboveOneHour() {
+        assertEquals("1:00:00", formatEtaSeconds(3600L))
+        assertEquals("1:02:03", formatEtaSeconds(3723L))
+    }
+
+    @Test
+    fun formatEtaSecondsClampsNegativeInput() {
+        assertEquals("0:00", formatEtaSeconds(-5L))
+    }
 }

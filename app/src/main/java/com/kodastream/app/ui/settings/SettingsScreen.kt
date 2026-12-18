@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Download
@@ -110,6 +111,7 @@ fun SettingsCategoryScreen(
             onOpenAppIcon = onOpenAppIcon,
             onBack = onBack,
         )
+        SettingsCategory.FX -> EffectsSettingsPage(onBack = onBack)
         SettingsCategory.PLAYER -> PlayerSettingsPage(onBack = onBack)
         SettingsCategory.DOWNLOADS -> DownloadsSettingsPage(onBack = onBack)
         SettingsCategory.PRIVACY -> PrivacySettingsPage(onBack = onBack)
@@ -130,6 +132,7 @@ fun SettingsCategoryScreen(
 private fun categoryTitle(category: SettingsCategory): Int = when (category) {
     SettingsCategory.ACCOUNT -> R.string.settings_account
     SettingsCategory.APPEARANCE -> R.string.settings_appearance
+    SettingsCategory.FX -> R.string.settings_fx
     SettingsCategory.PLAYER -> R.string.settings_cat_player
     SettingsCategory.DOWNLOADS -> R.string.settings_downloads
     SettingsCategory.PRIVACY -> R.string.settings_privacy_history
@@ -143,6 +146,7 @@ private fun categoryTitle(category: SettingsCategory): Int = when (category) {
 private fun categorySummary(category: SettingsCategory): Int = when (category) {
     SettingsCategory.ACCOUNT -> R.string.settings_cat_account_summary
     SettingsCategory.APPEARANCE -> R.string.settings_cat_appearance_summary
+    SettingsCategory.FX -> R.string.settings_cat_fx_summary
     SettingsCategory.PLAYER -> R.string.settings_cat_player_summary
     SettingsCategory.DOWNLOADS -> R.string.settings_cat_downloads_summary
     SettingsCategory.PRIVACY -> R.string.settings_cat_privacy_summary
@@ -155,6 +159,7 @@ private fun categorySummary(category: SettingsCategory): Int = when (category) {
 private fun categoryIcon(category: SettingsCategory): ImageVector = when (category) {
     SettingsCategory.ACCOUNT -> Icons.Rounded.Person
     SettingsCategory.APPEARANCE -> Icons.Rounded.Palette
+    SettingsCategory.FX -> Icons.Rounded.AutoAwesome
     SettingsCategory.PLAYER -> Icons.Rounded.PlayCircle
     SettingsCategory.DOWNLOADS -> Icons.Rounded.Download
     SettingsCategory.PRIVACY -> Icons.Rounded.History

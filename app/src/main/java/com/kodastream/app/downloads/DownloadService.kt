@@ -15,6 +15,8 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.kodastream.app.R
@@ -33,16 +35,22 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import okhttp3.Dispatcher
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.IOException
+import java.io.OutputStream
 import java.net.URI
 import java.time.Duration
 import javax.crypto.Cipher
@@ -63,6 +71,12 @@ class DownloadService : Service() {
         private const val TAG = "DownloadService"
         private const val CHANNEL_ID = "downloads"
         private const val NOTIFICATION_ID = 10
+
+        /** Progress ticks are frequent; the notification only needs a few per minute. */
+        private const val NOTIFICATION_MIN_INTERVAL_MS = 2_000L
+
+        /** One pump per burst: network callbacks arrive in flurries on a busy link. */
+        private const val PUMP_DEBOUNCE_MS = 250L
 
         const val ACTION_START = "com.kodastream.app.downloads.START"
         const val ACTION_PAUSE = "com.kodastream.app.downloads.PAUSE"
@@ -90,43 +104,85 @@ class DownloadService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val active = HashMap<String, Job>()
     private lateinit var notifications: NotificationManager
+    private var lastNotificationAt = 0L
+    private var lastNotificationSignature: String? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallbackRegistered = false
+
+    // Pumps run here, never on the caller's thread: the network callback and the
+    // preference listener both fire on the main thread, and a pump reads
+    // connectivity, reads preferences and rebuilds the notification.
+    private var pumpThread: HandlerThread? = null
+    private var pumpHandler: Handler? = null
+    private val pumpLock = Any()
+    private var pumpQueued = false
+    private var pendingHasWifi: Boolean? = null
+    private var pendingNonNetwork = false
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             Log.d(TAG, "networkCallback.onAvailable: network=$network")
-            val wifiOnly = AppPrefs.downloadWifiOnly(this@DownloadService)
-            val caps = connectivityManager?.getNetworkCapabilities(network)
-            val hasWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-            if (shouldTriggerPumpOnNetworkEvent(wifiOnly, hasWifi)) {
-                pump()
-            }
+            requestPump()
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            // Only the capability flag is read here: the pump thread decides what to do
+            // with it, so a flap on the link does not put work on the main thread.
             val hasWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-            Log.d(
-                TAG,
-                "networkCallback.onCapabilitiesChanged: hasWifi=$hasWifi",
-            )
-            val wifiOnly = AppPrefs.downloadWifiOnly(this@DownloadService)
-            if (shouldTriggerPumpOnNetworkEvent(wifiOnly, hasWifi)) {
-                pump()
-            }
+            requestPump(hasWifi = hasWifi)
         }
 
         override fun onLost(network: Network) {
             Log.d(TAG, "networkCallback.onLost: network=$network")
-            pump()
+            requestPump(always = true)
         }
     }
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == AppPrefs.KEY_DL_WIFI || key == AppPrefs.KEY_DL_MAX) {
-            Log.d(TAG, "prefListener changed key=$key -> triggering pump()")
-            pump()
+            Log.d(TAG, "prefListener changed key=$key -> requesting a pump")
+            requestPump()
         }
+    }
+
+    /**
+     * Coalesces every pump request into one run on the pump thread. Triggers arrive in
+     * bursts (capability changes especially), so one pump per burst is all that is needed.
+     * [hasWifi] carries a network event's transport so the Wi-Fi-only rule can be applied
+     * on the pump thread instead of here.
+     */
+    private fun requestPump(hasWifi: Boolean? = null, always: Boolean = false) {
+        val handler = pumpHandler
+        if (handler == null) {
+            pump()
+            return
+        }
+        synchronized(pumpLock) {
+            if (hasWifi != null) pendingHasWifi = hasWifi
+            if (hasWifi == null || always) pendingNonNetwork = true
+            if (pumpQueued) return
+            pumpQueued = true
+        }
+        handler.postDelayed({ runCoalescedPump() }, PUMP_DEBOUNCE_MS)
+    }
+
+    private fun runCoalescedPump() {
+        var hasWifi: Boolean? = null
+        var nonNetwork = false
+        synchronized(pumpLock) {
+            pumpQueued = false
+            hasWifi = pendingHasWifi
+            nonNetwork = pendingNonNetwork
+            pendingHasWifi = null
+            pendingNonNetwork = false
+        }
+        // Unchanged rule: with Wi-Fi-only on, a mobile-data event is not a reason to pump.
+        if (!nonNetwork && hasWifi != null &&
+            !shouldTriggerPumpOnNetworkEvent(AppPrefs.downloadWifiOnly(this), hasWifi)
+        ) {
+            return
+        }
+        pump()
     }
 
     /**
@@ -174,6 +230,9 @@ class DownloadService : Service() {
         promote()
 
         connectivityManager = getSystemService(ConnectivityManager::class.java)
+        val thread = HandlerThread("downloads-pump").apply { start() }
+        pumpThread = thread
+        pumpHandler = Handler(thread.looper)
         try {
             connectivityManager?.registerDefaultNetworkCallback(networkCallback)
             networkCallbackRegistered = true
@@ -203,14 +262,14 @@ class DownloadService : Service() {
                     val job = synchronized(active) { active.remove(id) }
                     job?.cancel()
                 }
-                pump()
+                requestPump()
             }
 
             ACTION_RESUME -> {
                 id?.let {
                     DownloadStore.updateState(this, it, DownloadStore.STATE_QUEUED)
                 }
-                pump()
+                requestPump()
             }
 
             ACTION_CANCEL -> {
@@ -223,14 +282,14 @@ class DownloadService : Service() {
                     }
                     DownloadStore.remove(this, id)
                 }
-                pump()
+                requestPump()
             }
 
             ACTION_RETRY -> {
                 id?.let {
                     DownloadStore.updateState(this, it, DownloadStore.STATE_QUEUED)
                 }
-                pump()
+                requestPump()
             }
 
             ACTION_PAUSE_ALL -> {
@@ -243,7 +302,7 @@ class DownloadService : Service() {
                 DownloadStore.current(this)
                     .filter { it.state == DownloadStore.STATE_DOWNLOADING || it.state == DownloadStore.STATE_QUEUED }
                     .forEach { DownloadStore.updateState(this, it.id, DownloadStore.STATE_PAUSED) }
-                pump()
+                requestPump()
             }
 
             ACTION_CANCEL_ALL -> {
@@ -260,12 +319,12 @@ class DownloadService : Service() {
                         DownloadLocations.delete(this, d.posterUri)
                         DownloadStore.remove(this, d.id)
                     }
-                pump()
+                requestPump()
             }
 
             // START and a sticky restart both fall through to the pump, which
             // re-adopts records left "downloading" by a killed service.
-            else -> pump()
+            else -> requestPump()
         }
         return START_STICKY
     }
@@ -280,6 +339,10 @@ class DownloadService : Service() {
             }
             networkCallbackRegistered = false
         }
+        pumpHandler?.removeCallbacksAndMessages(null)
+        pumpHandler = null
+        pumpThread?.quitSafely()
+        pumpThread = null
         scope.cancel()
         super.onDestroy()
     }
@@ -309,6 +372,10 @@ class DownloadService : Service() {
             DownloadStore.current(this)
                 .filter { it.state == DownloadStore.STATE_DOWNLOADING && it.id !in active }
                 .forEach { DownloadStore.updateState(this, it.id, DownloadStore.STATE_QUEUED) }
+
+            // Keep one resume job pending while there is work, so a reboot or a
+            // process kill the system does not recover still ends up here.
+            DownloadResume.sync(this, hasUnfinishedDownloads(DownloadStore.current(this)))
 
             val wifiOnly = AppPrefs.downloadWifiOnly(this)
             val max = AppPrefs.downloadMaxConcurrent(this)
@@ -353,7 +420,7 @@ class DownloadService : Service() {
                             synchronized(active) {
                                 active.remove(download.id)
                             }
-                            pump()
+                            requestPump()
                         }
                     }
                 }
@@ -417,6 +484,7 @@ class DownloadService : Service() {
                 }
                 Log.d(TAG, "runDownload(): completed successfully id=$id")
                 DownloadStore.updateState(this, id, DownloadStore.STATE_DONE)
+                DownloadStore.update(this, id) { d -> d.copy(restartedFromZero = false) }
                 updateNotification()
                 return
             } catch (e: CancellationException) {
@@ -503,12 +571,55 @@ class DownloadService : Service() {
     }
 
     /** One file of bytes: streams to the target and resumes with HTTP Range. */
-    private fun downloadDirect(id: String, job: Job?) {
+    private suspend fun downloadDirect(id: String, job: Job?) {
         val record = DownloadStore.find(this, id) ?: return
         val resume = record.receivedBytes > 0
         var uri = DownloadLocations.ensureTarget(this, record, fresh = !resume)
             ?: throw IOException("Cannot create the target file")
         var startOffset = if (resume) DownloadLocations.fileLength(this, uri) else 0L
+
+        val client = clientFor(record)
+        val connections = directConcurrency(AppPrefs.downloadSegmentConcurrency(this))
+        if (connections > 1) {
+            // One small range request decides whether this server can serve the
+            // file in parallel pieces at all.
+            val probe = probeRange(client, record)
+            val resumingPieces = record.directPieceSize > 0L &&
+                record.directPieces > 0 &&
+                record.directTotal == probe.total
+            if (shouldSegmentDirect(probe.supported, probe.total, connections) &&
+                (startOffset == 0L || resumingPieces)
+            ) {
+                val pool = segmentClient(client, connections)
+                val finished = try {
+                    downloadDirectSegmented(
+                        id = id,
+                        job = job,
+                        uri = uri,
+                        record = record,
+                        pool = pool,
+                        total = probe.total,
+                        connections = connections,
+                        tempDir = directTempDir(id),
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    // Never fail the download because the pool did: drop the
+                    // staged pieces and finish on one connection instead.
+                    logWarning(TAG, "Multi-connection download failed (${t.message}); falling back to one connection")
+                    directTempDir(id).deleteRecursively()
+                    DownloadStore.update(this, id) { d ->
+                        d.copy(directPieces = 0, directPieceOffset = 0L, directPieceSize = 0L, directTotal = 0L)
+                    }
+                    false
+                }
+                if (finished) return
+                // Whatever reached the file is a valid prefix; carry on from it.
+                startOffset = DownloadLocations.fileLength(this, uri)
+                DownloadStore.update(this, id) { d -> d.copy(receivedBytes = startOffset) }
+            }
+        }
 
         val headers = safeHeaders(record.headers)
         val request = Request.Builder()
@@ -522,7 +633,7 @@ class DownloadService : Service() {
             }
             .build()
 
-        clientFor(record).newCall(request).execute().use { response ->
+        client.newCall(request).execute().use { response ->
             if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
             val decision = resumeDecision(startOffset, response.code)
             if (decision == ResumeAction.ERROR) throw IOException("HTTP ${response.code}")
@@ -533,6 +644,7 @@ class DownloadService : Service() {
                 uri = DownloadLocations.ensureTarget(this, record, fresh = true)
                     ?: throw IOException("Cannot create the target file")
                 startOffset = 0L
+                DownloadStore.update(this, id) { d -> d.copy(restartedFromZero = true) }
             }
 
             val contentLength = response.body?.contentLength() ?: -1L
@@ -555,7 +667,9 @@ class DownloadService : Service() {
 
             val input = response.body?.byteStream() ?: throw IOException("Empty body")
             var received = startOffset
-            var lastPublish = 0L
+            var lastPublish = System.currentTimeMillis()
+            var lastPublishBytes = startOffset
+            var rate = 0L
             try {
                 DownloadLocations.openOutput(this, uri, append = startOffset > 0).use { output ->
                     val buffer = ByteArray(512 * 1024)
@@ -567,9 +681,17 @@ class DownloadService : Service() {
                         received += read
                         val now = System.currentTimeMillis()
                         if (now - lastPublish > 900) {
+                            // The rate is measured from the bytes this loop
+                            // already counts, so no extra polling is needed.
+                            rate = smoothedBytesPerSecond(
+                                previous = rate,
+                                deltaBytes = received - lastPublishBytes,
+                                elapsedMs = now - lastPublish,
+                            )
                             lastPublish = now
-                            DownloadStore.updateProgress(this, id, received, total)
-                            updateNotification()
+                            lastPublishBytes = received
+                            DownloadStore.updateProgress(this, id, received, total, bytesPerSecond = rate)
+                            notifyProgress()
                         }
                     }
                     output.flush()
@@ -593,7 +715,7 @@ class DownloadService : Service() {
     private class Segment(val url: String, val key: Pair<String, String>?)
 
     /** An HLS stream: fetch the playlist, download every segment (AES-128 aware), append to one .ts file. */
-    private fun downloadHls(id: String, job: Job?) {
+    private suspend fun downloadHls(id: String, job: Job?) {
         val record = DownloadStore.find(this, id) ?: return
         val resume = record.hlsSegment > 0 || record.hlsInitWritten
         val uri = DownloadLocations.ensureTarget(this, record, fresh = !resume)
@@ -641,60 +763,491 @@ class DownloadService : Service() {
 
         DownloadStore.update(this, id) { d -> d.copy(fileUri = uri, hlsTotal = segments.size) }
 
-        var index = if (record.hlsSegment > 0) record.hlsSegment else 0
-        var receivedBytes = record.receivedBytes
-        DownloadLocations.openOutput(this, uri, append = resume).use { output ->
-            if (initUrl != null && !record.hlsInitWritten && record.hlsSegment == 0) {
-                checkAlive(job)
-                val initBytes = fetchBytes(initUrl, record)
-                output.write(initBytes)
-                output.flush()
-                receivedBytes += initBytes.size
-                DownloadStore.updateProgress(
-                    context = this,
-                    id = id,
-                    bytes = receivedBytes,
-                    total = 0L,
-                    hlsInitWritten = true,
-                )
-            }
-
-            while (index < segments.size) {
-                checkAlive(job)
-                val segment = segments[index]
-                var bytes = fetchBytes(segment.url, record)
-                segment.key?.let { (keyUrl, ivHex) ->
-                    val keyBytes = fetchBytes(keyUrl, record)
-                    val iv = if (ivHex.isNotBlank()) {
-                        ivHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-                    } else {
-                        // Default IV: the media sequence number, big endian.
-                        ByteArray(16).also { buffer ->
-                            var n = mediaSequence + index
-                            for (i in 15 downTo 0) {
-                                buffer[i] = (n and 0xFF).toByte()
-                                n = n shr 8
-                            }
-                        }
-                    }
-                    val cipher = Cipher.getInstance("AES/CBC/NoPadding")
-                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(iv))
-                    bytes = cipher.doFinal(bytes)
-                }
-                output.write(bytes)
-                index++
-                receivedBytes += bytes.size
-                DownloadStore.updateProgress(
-                    context = this,
-                    id = id,
-                    bytes = receivedBytes,
-                    total = 0L,
-                    hlsSegment = index,
-                )
-                updateNotification()
-            }
-            output.flush()
+        // The segment index on its own is not a safe resume point: the process
+        // can die after a segment's bytes reached the file but before the index
+        // was saved, and resuming from the stale index would append that segment
+        // a second time. The saved offset is the file length that belongs to the
+        // index, so a resume cuts everything past it and fetches that segment
+        // again instead of duplicating it.
+        val plan = if (resume) {
+            planHlsResume(
+                committedSegment = record.hlsSegment,
+                committedOffset = record.hlsSegmentOffset,
+                actualLength = DownloadLocations.fileLength(this, uri),
+            )
+        } else {
+            HlsResumePlan(startIndex = 0, truncateTo = 0L, rewriteInit = false)
         }
+        var index = plan.startIndex
+        var receivedBytes = plan.truncateTo
+        var initDone = record.hlsInitWritten && !plan.rewriteInit && plan.truncateTo > 0L
+        if (resume) {
+            if (DownloadLocations.fileLength(this, uri) != plan.truncateTo) {
+                DownloadLocations.truncate(this, uri, plan.truncateTo)
+            }
+            DownloadStore.update(this, id) { d ->
+                d.copy(
+                    receivedBytes = plan.truncateTo,
+                    hlsSegment = plan.startIndex,
+                    hlsInitWritten = initDone,
+                    bytesPerSecond = 0L,
+                )
+            }
+            DownloadStore.flush(this)
+        }
+
+        // Segments are fetched ahead of the append cursor: a bounded window is
+        // staged into cache files in parallel, then appended in strict index
+        // order, so the target file is still written sequentially and a resume
+        // point is still committed before every append.
+        val concurrency = segmentConcurrency(AppPrefs.downloadSegmentConcurrency(this))
+        val tempDir = segmentTempDir(id)
+        tempDir.deleteRecursively()
+        val keyCache = HashMap<String, ByteArray>()
+        val client = clientFor(record)
+        val segmentPool = if (concurrency > 1) segmentClient(client, concurrency) else null
+        var parallel = segmentPool != null
+
+        var rate = 0L
+        try {
+            DownloadLocations.openOutput(this, uri, append = plan.truncateTo > 0L).use { output ->
+                if (initUrl != null && !initDone && index == 0) {
+                    checkAlive(job)
+                    val initBytes = fetchBytesWith(client, initUrl, record)
+                    output.write(initBytes)
+                    output.flush()
+                    receivedBytes += initBytes.size
+                    initDone = true
+                    DownloadStore.updateProgress(
+                        context = this,
+                        id = id,
+                        bytes = receivedBytes,
+                        total = 0L,
+                        hlsSegment = 0,
+                        hlsInitWritten = true,
+                        hlsSegmentOffset = receivedBytes,
+                    )
+                    DownloadStore.flush(this)
+                }
+
+                while (index < segments.size) {
+                    checkAlive(job)
+                    if (parallel && segmentPool != null && segments.size - index > 1) {
+                        val windowEnd = segmentWindowEnd(index, segments.size, concurrency)
+                        val windowStartedAt = System.currentTimeMillis()
+                        val windowBytesBefore = receivedBytes
+                        val staged = try {
+                            stageSegments(
+                                job = job,
+                                client = segmentPool,
+                                record = record,
+                                segments = segments,
+                                from = index,
+                                to = windowEnd,
+                                mediaSequence = mediaSequence,
+                                keyCache = keyCache,
+                                dir = tempDir,
+                                permits = concurrency,
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (t: Throwable) {
+                            // A failure inside the pool never fails the download:
+                            // drop what was staged and finish the old way.
+                            logWarning(TAG, "Parallel segments failed (${t.message}); falling back to sequential")
+                            tempDir.deleteRecursively()
+                            null
+                        }
+                        if (staged != null) {
+                            for (offset in staged.indices) {
+                                val segmentIndex = index + offset
+                                checkAlive(job)
+                                // Same discipline as the sequential path: the resume
+                                // point is on disk before the bytes go in.
+                                DownloadStore.updateProgress(
+                                    context = this,
+                                    id = id,
+                                    bytes = receivedBytes,
+                                    total = 0L,
+                                    hlsSegment = segmentIndex,
+                                    hlsSegmentOffset = receivedBytes,
+                                )
+                                DownloadStore.flush(this)
+                                receivedBytes += appendSegmentFile(output, staged[offset])
+                                staged[offset].delete()
+                                index = segmentIndex + 1
+                                DownloadStore.updateProgress(
+                                    context = this,
+                                    id = id,
+                                    bytes = receivedBytes,
+                                    total = 0L,
+                                    hlsSegment = index,
+                                    hlsSegmentOffset = receivedBytes,
+                                )
+                            }
+                            rate = smoothedBytesPerSecond(
+                                previous = rate,
+                                deltaBytes = receivedBytes - windowBytesBefore,
+                                elapsedMs = System.currentTimeMillis() - windowStartedAt,
+                            )
+                            DownloadStore.updateProgress(this, id, receivedBytes, 0L, bytesPerSecond = rate)
+                            notifyProgress()
+                            continue
+                        }
+                        parallel = false
+                    }
+
+                    // Sequential: one segment at a time.
+                    DownloadStore.updateProgress(
+                        context = this,
+                        id = id,
+                        bytes = receivedBytes,
+                        total = 0L,
+                        hlsSegment = index,
+                        hlsSegmentOffset = receivedBytes,
+                    )
+                    DownloadStore.flush(this)
+                    val segment = segments[index]
+                    val segmentStartedAt = System.currentTimeMillis()
+                    val bytes = fetchSegmentBytes(client, record, segment, index, mediaSequence, keyCache)
+                    output.write(bytes)
+                    output.flush()
+                    index++
+                    receivedBytes += bytes.size
+                    rate = smoothedBytesPerSecond(
+                        previous = rate,
+                        deltaBytes = bytes.size.toLong(),
+                        elapsedMs = System.currentTimeMillis() - segmentStartedAt,
+                    )
+                    DownloadStore.updateProgress(
+                        context = this,
+                        id = id,
+                        bytes = receivedBytes,
+                        total = 0L,
+                        hlsSegment = index,
+                        hlsSegmentOffset = receivedBytes,
+                        bytesPerSecond = rate,
+                    )
+                    notifyProgress()
+                }
+                output.flush()
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    /** Where the pieces of a multi-connection direct download wait for their turn. */
+    private fun directTempDir(id: String): File =
+        File(File(filesDir, "direct_parts"), id.hashCode().toString())
+
+    /**
+     * One byte with a Range header: 206 plus a Content-Range total means the
+     * server can serve this file in pieces. A 200 means it ignored the range,
+     * and the body is closed unread.
+     */
+    private fun probeRange(client: OkHttpClient, record: DownloadStore.Download): RangeProbe {
+        val request = Request.Builder()
+            .url(record.linkUrl)
+            .headers(safeHeaders(record.headers).toHeaders())
+            .apply {
+                if (record.headers.keys.none { it.equals("user-agent", ignoreCase = true) }) {
+                    header("User-Agent", USER_AGENT)
+                }
+                header("Range", "bytes=0-0")
+            }
+            .build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
+                if (response.code == 206) {
+                    val total = response.header("Content-Range")
+                        ?.substringAfterLast('/')
+                        ?.trim()
+                        ?.toLongOrNull()
+                        ?: -1L
+                    val acceptRanges = response.header("Accept-Ranges")
+                        ?.contains("bytes", ignoreCase = true) == true
+                    RangeProbe(supported = acceptRanges && total > 0L, total = total)
+                } else {
+                    val total = response.body?.contentLength() ?: -1L
+                    RangeProbe(supported = false, total = total)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            RangeProbe(supported = false, total = -1L)
+        }
+    }
+
+    /** Fetches one byte range into [file]; throws unless the server sends exactly that range. */
+    private fun fetchRangeToFile(
+        client: OkHttpClient,
+        record: DownloadStore.Download,
+        range: ByteRange,
+        file: File,
+    ) {
+        client.newCall(requestForRange(record, range)).execute().use { response ->
+            if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
+            if (response.code != 206) throw IOException("Range not honoured: HTTP ${response.code}")
+            val body = response.body ?: throw IOException("Empty body")
+            var written = 0L
+            body.byteStream().use { input ->
+                file.outputStream().use { output ->
+                    val buffer = ByteArray(256 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        output.write(buffer, 0, read)
+                        written += read
+                    }
+                }
+            }
+            if (written != range.length) throw IOException("Short range: $written/${range.length} bytes")
+        }
+    }
+
+    private fun requestForRange(record: DownloadStore.Download, range: ByteRange): Request =
+        Request.Builder()
+            .url(record.linkUrl)
+            .headers(safeHeaders(record.headers).toHeaders())
+            .apply {
+                if (record.headers.keys.none { it.equals("user-agent", ignoreCase = true) }) {
+                    header("User-Agent", USER_AGENT)
+                }
+                header("Range", "bytes=${range.start}-${range.end}")
+            }
+            .build()
+
+    /** Fetches one round of pieces into cache files with the shared pool; throws if any fails. */
+    private suspend fun stagePieces(
+        job: Job?,
+        client: OkHttpClient,
+        record: DownloadStore.Download,
+        dir: File,
+        firstPiece: Int,
+        ranges: List<ByteRange>,
+    ): List<File> = coroutineScope {
+        if (!dir.exists() && !dir.mkdirs()) throw IOException("Cannot create the piece cache")
+        val staged = ranges.mapIndexed { offset, range ->
+            async(Dispatchers.IO) {
+                checkAlive(job)
+                val file = File(dir, "piece_${firstPiece + offset}.part")
+                fetchRangeToFile(client, record, range, file)
+                file
+            }
+        }
+        staged.awaitAll()
+    }
+
+    /**
+     * A direct file over several Range connections: pieces are staged in cache
+     * files and appended to the target in order, so the target is still written
+     * sequentially. Returns true when the file is complete; false means the
+     * caller should carry on with one connection.
+     */
+    private suspend fun downloadDirectSegmented(
+        id: String,
+        job: Job?,
+        uri: String,
+        record: DownloadStore.Download,
+        pool: OkHttpClient,
+        total: Long,
+        connections: Int,
+        tempDir: File,
+    ): Boolean {
+        val pieceSize = directPieceSize(total, connections)
+        if (pieceSize <= 0L) return false
+        val actual = DownloadLocations.fileLength(this, uri)
+        val plan = planDirectResume(
+            recordedPieces = record.directPieces,
+            recordedOffset = record.directPieceOffset,
+            recordedTotal = record.directTotal,
+            recordedPieceSize = record.directPieceSize,
+            actualLength = actual,
+            total = total,
+        ) ?: return false
+
+        val free = DownloadLocations.freeBytes(this)
+        if (DownloadLocations.shouldBlockForSpace(free, (total - plan.truncateTo).coerceAtLeast(0L))) {
+            throw NotEnoughSpaceException()
+        }
+
+        if (actual != plan.truncateTo) DownloadLocations.truncate(this, uri, plan.truncateTo)
+        var received = plan.truncateTo
+        var pieceIndex = plan.startPiece
+        DownloadStore.update(this, id) { d ->
+            d.copy(
+                receivedBytes = received,
+                totalBytes = total,
+                directPieces = pieceIndex,
+                directPieceOffset = received,
+                directPieceSize = pieceSize,
+                directTotal = total,
+                bytesPerSecond = 0L,
+            )
+        }
+        DownloadStore.flush(this)
+
+        tempDir.deleteRecursively()
+        var rate = 0L
+        try {
+            DownloadLocations.openOutput(this, uri, append = received > 0L).use { output ->
+                while (true) {
+                    checkAlive(job)
+                    val ranges = (0 until connections).mapNotNull { offset ->
+                        pieceRange(total, pieceSize, pieceIndex + offset)
+                    }
+                    if (ranges.isEmpty()) break
+                    val windowStartedAt = System.currentTimeMillis()
+                    val windowBytesBefore = received
+                    val staged = stagePieces(
+                        job = job,
+                        client = pool,
+                        record = record,
+                        dir = tempDir,
+                        firstPiece = pieceIndex,
+                        ranges = ranges,
+                    )
+                    for (i in staged.indices) {
+                        checkAlive(job)
+                        // The resume point is on disk before the bytes go in, the
+                        // same discipline the sequential paths use.
+                        DownloadStore.updateProgress(
+                            context = this,
+                            id = id,
+                            bytes = received,
+                            total = total,
+                            directPieces = pieceIndex,
+                            directPieceOffset = received,
+                        )
+                        DownloadStore.flush(this)
+                        received += appendSegmentFile(output, staged[i])
+                        staged[i].delete()
+                        pieceIndex++
+                        DownloadStore.updateProgress(
+                            context = this,
+                            id = id,
+                            bytes = received,
+                            total = total,
+                            directPieces = pieceIndex,
+                            directPieceOffset = received,
+                        )
+                    }
+                    rate = smoothedBytesPerSecond(
+                        previous = rate,
+                        deltaBytes = received - windowBytesBefore,
+                        elapsedMs = System.currentTimeMillis() - windowStartedAt,
+                    )
+                    DownloadStore.updateProgress(this, id, received, total, bytesPerSecond = rate)
+                    notifyProgress()
+                }
+                output.flush()
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+
+        if (received != total) throw IOException("Incomplete download: $received/$total bytes")
+        DownloadStore.updateProgress(this, id, received, total)
+        return true
+    }
+
+    /** Where parallel segments wait before they are appended in order. */
+    private fun segmentTempDir(id: String): File =
+        File(File(filesDir, "hls_segments"), id.hashCode().toString())
+
+    /**
+     * A client for the segment pool: same connection pool, interceptors and
+     * signed headers as the player's, with its own dispatcher so the pool is
+     * bounded and one host never gets more than [MAX_SEGMENT_REQUESTS_PER_HOST]
+     * connections at a time.
+     */
+    private fun segmentClient(base: OkHttpClient, concurrency: Int): OkHttpClient {
+        val dispatcher = Dispatcher().apply {
+            maxRequests = concurrency
+            maxRequestsPerHost = segmentPerHostCap(concurrency)
+        }
+        return base.newBuilder().dispatcher(dispatcher).build()
+    }
+
+    /** Fetches segments [from, to) into cache files with a bounded pool; throws if any of them fails. */
+    private suspend fun stageSegments(
+        job: Job?,
+        client: OkHttpClient,
+        record: DownloadStore.Download,
+        segments: List<Segment>,
+        from: Int,
+        to: Int,
+        mediaSequence: Long,
+        keyCache: MutableMap<String, ByteArray>,
+        dir: File,
+        permits: Int,
+    ): List<File> = coroutineScope {
+        if (!dir.exists() && !dir.mkdirs()) throw IOException("Cannot create the segment cache")
+        val slots = Semaphore(permits)
+        val staged = (from until to).map { i ->
+            async(Dispatchers.IO) {
+                slots.withPermit {
+                    checkAlive(job)
+                    val bytes = fetchSegmentBytes(client, record, segments[i], i, mediaSequence, keyCache)
+                    File(dir, segmentTempName(i)).also { it.writeBytes(bytes) }
+                }
+            }
+        }
+        staged.awaitAll()
+    }
+
+    /** Copies one staged segment into the target file; returns the bytes written. */
+    private fun appendSegmentFile(output: OutputStream, file: File): Long {
+        var written = 0L
+        file.inputStream().use { input ->
+            val buffer = ByteArray(256 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                output.write(buffer, 0, read)
+                written += read
+            }
+        }
+        output.flush()
+        return written
+    }
+
+    /**
+     * One segment, decrypted when the playlist gave it a key. The AES key is
+     * fetched once per playlist and reused, not once per segment.
+     */
+    private fun fetchSegmentBytes(
+        client: OkHttpClient,
+        record: DownloadStore.Download,
+        segment: Segment,
+        index: Int,
+        mediaSequence: Long,
+        keyCache: MutableMap<String, ByteArray>,
+    ): ByteArray {
+        val raw = fetchBytesWith(client, segment.url, record)
+        val key = segment.key ?: return raw
+        val (keyUrl, ivHex) = key
+        val keyBytes = synchronized(keyCache) {
+            keyCache.getOrPut(keyUrl) { fetchBytesWith(client, keyUrl, record) }
+        }
+        val iv = if (ivHex.isNotBlank()) {
+            ivHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        } else {
+            // Default IV: the media sequence number, big endian.
+            ByteArray(16).also { buffer ->
+                var n = mediaSequence + index
+                for (i in 15 downTo 0) {
+                    buffer[i] = (n and 0xFF).toByte()
+                    n = n shr 8
+                }
+            }
+        }
+        val cipher = Cipher.getInstance("AES/CBC/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(iv))
+        return cipher.doFinal(raw)
     }
 
     /** Saves the provider's subtitle beside the video, same folder, same name. */
@@ -777,7 +1330,10 @@ class DownloadService : Service() {
         }
 
     private fun fetchBytes(url: String, record: DownloadStore.Download): ByteArray =
-        clientFor(record).newCall(requestFor(url, clientFor(record), record.headers)).execute().use { response ->
+        fetchBytesWith(clientFor(record), url, record)
+
+    private fun fetchBytesWith(client: OkHttpClient, url: String, record: DownloadStore.Download): ByteArray =
+        client.newCall(requestFor(url, client, record.headers)).execute().use { response ->
             if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
             if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
             response.body?.bytes() ?: throw IOException("Empty body")
@@ -877,12 +1433,42 @@ class DownloadService : Service() {
         return builder.build()
     }
 
+    /** Progress-tick notification: same content, but at most one rebuild every two seconds. */
+    private fun notifyProgress() {
+        val now = System.currentTimeMillis()
+        if (now - lastNotificationAt < NOTIFICATION_MIN_INTERVAL_MS) return
+        lastNotificationAt = now
+        updateNotification()
+    }
+
     private fun updateNotification() {
+        // Pumps run whether or not the visible state moved, so the notification is only
+        // rebuilt when what it says actually changes.
+        val signature = notificationSignature()
+        if (signature == lastNotificationSignature) return
+        lastNotificationSignature = signature
+        lastNotificationAt = System.currentTimeMillis()
         try {
             notifications.notify(NOTIFICATION_ID, buildNotification())
         } catch (_: SecurityException) {
             // POST_NOTIFICATIONS denied: the work continues, unseen.
         }
+    }
+
+    /** What the notification would say right now, cheap enough to compute on every pump. */
+    private fun notificationSignature(): String {
+        val all = DownloadStore.current(this)
+        val running = all.filter { it.state == DownloadStore.STATE_DOWNLOADING }
+        val queued = all.count { it.state == DownloadStore.STATE_QUEUED }
+        val state = resolveDownloadNotificationState(
+            hasRunning = running.isNotEmpty(),
+            hasQueued = queued > 0,
+            wifiOnly = AppPrefs.downloadWifiOnly(this),
+            onWifi = isOnWifi(),
+        )
+        val first = running.firstOrNull() ?: all.firstOrNull { it.state == DownloadStore.STATE_QUEUED }
+        val percent = first?.progressFraction?.takeIf { it >= 0f }?.let { (it * 100).toInt() } ?: -1
+        return "$state|${running.size}|$queued|${first?.id}|$percent"
     }
 }
 
@@ -909,6 +1495,153 @@ internal fun resumeDecision(startOffset: Long, responseCode: Int): ResumeAction 
 /** True when a failed attempt left more on disk than the previous failure did. */
 internal fun downloadAdvanced(lastBytes: Long, lastSegment: Int, bytes: Long, segment: Int): Boolean =
     bytes > lastBytes || segment > lastSegment
+
+/** One small range request tells us whether a direct file can come in pieces. */
+internal class RangeProbe(val supported: Boolean, val total: Long)
+
+/** Below this size a direct file is not worth splitting. */
+internal const val MIN_SEGMENTED_BYTES = 8L * 1024 * 1024L
+
+/** Pieces smaller than this make the bookkeeping cost more than it saves. */
+internal const val MIN_DIRECT_PIECE_BYTES = 4L * 1024 * 1024L
+
+/** Direct-file connections: the shared setting allows up to eight. */
+internal const val MAX_DIRECT_CONNECTIONS = 8
+
+/** Pieces per connection in one round, so the pool does not idle between rounds. */
+internal const val DIRECT_PIECES_PER_CONNECTION = 2
+
+/** A half-open byte range, inclusive on both ends like HTTP Range. */
+internal data class ByteRange(val start: Long, val end: Long) {
+    val length: Long get() = end - start + 1L
+}
+
+internal fun directConcurrency(configured: Int): Int =
+    configured.coerceIn(1, MAX_DIRECT_CONNECTIONS)
+
+/** True when this file can be fetched over several connections. */
+internal fun shouldSegmentDirect(acceptRanges: Boolean, total: Long, connections: Int): Boolean =
+    acceptRanges && total >= MIN_SEGMENTED_BYTES && directConcurrency(connections) > 1
+
+/**
+ * Size of one piece: the file split into two rounds of [connections] pieces,
+ * never smaller than [MIN_DIRECT_PIECE_BYTES].
+ */
+internal fun directPieceSize(total: Long, connections: Int): Long {
+    if (total <= 0L) return 0L
+    val pieces = directConcurrency(connections) * DIRECT_PIECES_PER_CONNECTION
+    val size = (total + pieces - 1L) / pieces
+    return size.coerceAtLeast(MIN_DIRECT_PIECE_BYTES)
+}
+
+/** The range of piece [index], or null once the file is used up. */
+internal fun pieceRange(total: Long, pieceSize: Long, index: Int): ByteRange? {
+    if (total <= 0L || pieceSize <= 0L || index < 0) return null
+    val start = pieceSize * index.toLong()
+    if (start >= total) return null
+    val end = minOf(start + pieceSize, total) - 1L
+    return ByteRange(start, end)
+}
+
+/**
+ * Where a multi-connection download has to continue. Null means the recorded
+ * state cannot be trusted, and the caller resumes on one connection instead.
+ */
+internal data class DirectResumePlan(val startPiece: Int, val truncateTo: Long)
+
+internal fun planDirectResume(
+    recordedPieces: Int,
+    recordedOffset: Long,
+    recordedTotal: Long,
+    recordedPieceSize: Long,
+    actualLength: Long,
+    total: Long,
+): DirectResumePlan? {
+    if (recordedPieces <= 0 && recordedOffset <= 0L) return DirectResumePlan(0, 0L)
+    if (recordedPieceSize <= 0L) return null
+    // A different total means a different layout: the recorded boundaries mean
+    // nothing now, so the single-connection resume takes over.
+    if (recordedTotal != total) return null
+    if (actualLength < recordedOffset) return null
+    return DirectResumePlan(recordedPieces.coerceAtLeast(0), recordedOffset.coerceAtLeast(0L))
+}
+
+/** Segment fetches in flight per download; 1 keeps the old sequential path. */
+internal const val MAX_SEGMENT_CONCURRENCY = 6
+
+/** The segment pool never opens more than this many connections to one host. */
+internal const val MAX_SEGMENT_REQUESTS_PER_HOST = 4
+
+/** Clamps the configured pool size into the range the downloader supports. */
+internal fun segmentConcurrency(configured: Int): Int = configured.coerceIn(1, MAX_SEGMENT_CONCURRENCY)
+
+/** Per-host connection cap for the segment pool. */
+internal fun segmentPerHostCap(concurrency: Int): Int =
+    segmentConcurrency(concurrency).coerceAtMost(MAX_SEGMENT_REQUESTS_PER_HOST)
+
+/**
+ * End (exclusive) of one parallel window: two segments staged per permit, so
+ * the pool does not idle while the append catches up.
+ */
+internal fun segmentWindowEnd(index: Int, total: Int, concurrency: Int): Int =
+    minOf(index + segmentConcurrency(concurrency) * 2, total)
+
+/** Cache file name for one staged segment. */
+internal fun segmentTempName(index: Int): String = "$index.part"
+
+/**
+ * Smooths a download rate for display: the newest sample gets a quarter of the
+ * weight, so the number does not jump between progress ticks. Pure, so it is
+ * testable without a device.
+ */
+internal fun smoothedBytesPerSecond(previous: Long, deltaBytes: Long, elapsedMs: Long): Long {
+    if (deltaBytes <= 0L || elapsedMs <= 0L) return previous.coerceAtLeast(0L)
+    val instant = deltaBytes * 1000L / elapsedMs
+    if (previous <= 0L) return instant
+    return ((previous * 3L) + instant) / 4L
+}
+
+/**
+ * Where an interrupted HLS download has to continue, and how much of the file
+ * survives. [truncateTo] is the length the file must be cut back to before the
+ * first segment is fetched again; [startIndex] is the first segment still
+ * missing; [rewriteInit] says the file was reset, so the init segment has to be
+ * written again too.
+ */
+internal data class HlsResumePlan(
+    val startIndex: Int,
+    val truncateTo: Long,
+    val rewriteInit: Boolean,
+)
+
+/**
+ * Works out the resume point of an interrupted HLS download.
+ *
+ * [committedSegment] and [committedOffset] are the pair saved to disk before a
+ * segment was appended, so the file can legitimately hold a partial segment
+ * past [committedOffset]: those bytes are dropped. A record with no offset was
+ * written by an older version and keeps the old behaviour of trusting the file,
+ * except when the file holds bytes the record cannot explain at all.
+ */
+internal fun planHlsResume(
+    committedSegment: Int,
+    committedOffset: Long,
+    actualLength: Long,
+): HlsResumePlan {
+    val segment = committedSegment.coerceAtLeast(0)
+    val offset = committedOffset.coerceAtLeast(0L)
+    val actual = actualLength.coerceAtLeast(0L)
+    if (offset <= 0L) {
+        // No committed boundary: an older record. Nothing but the init segment
+        // can be in the file while the index still says zero segments, so those
+        // bytes are unexplained and the download starts over.
+        if (segment == 0 && actual > 0L) return HlsResumePlan(0, 0L, rewriteInit = true)
+        return HlsResumePlan(segment, actual, rewriteInit = false)
+    }
+    // The record is ahead of the file: nothing on disk can be trusted.
+    if (actual < offset) return HlsResumePlan(0, 0L, rewriteInit = true)
+    return HlsResumePlan(segment, offset, rewriteInit = false)
+}
 
 /**
  * Extracts the URI attribute from the first #EXT-X-MAP tag in the playlist.

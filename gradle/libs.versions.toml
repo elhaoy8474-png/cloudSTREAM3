@@ -28,6 +28,7 @@ jsoup = "1.23.2"
 junit = "4.13.2"
 junitKtx = "1.3.0"
 junitVersion = "1.3.0"
+robolectric = "4.16"
 juniversalchardet = "2.5.0"
 kotlinGradlePlugin = "2.4.0"
 kotlinxAtomicfu = "0.33.0"
@@ -71,6 +72,7 @@ axLifecycle = "2.9.4"
 axLifecycleViewModelCompose = "2.8.7"
 axComposeBom = "2026.09.00"
 axMaterial3 = "1.5.0-alpha29"
+mlkitTranslate = "17.0.3"
 axNavigationCompose = "2.8.5"
 axProfileInstaller = "1.4.1"
 axMedia3 = "1.9.3" # matches nextlib 1.9.3-0.12.0 and the ported CloudStream player
@@ -114,6 +116,7 @@ coil-network-ktor3 = { module = "io.coil-kt.coil3:coil-network-ktor3", version.r
 coil-network-okhttp = { module = "io.coil-kt.coil3:coil-network-okhttp", version.ref = "coil" }
 colorpicker = { module = "com.github.recloudstream:color-picker-android", version.ref = "colorpicker" }
 conscrypt-android = { module = "org.conscrypt:conscrypt-android", version.ref = "conscryptAndroid" }
+conscrypt-openjdk-uber = { module = "org.conscrypt:conscrypt-openjdk-uber", version.ref = "conscryptAndroid" }
 nicehttp = { module = "com.github.Blatzar:NiceHttp", version.ref = "nicehttp" }
 constraintlayout = { module = "androidx.constraintlayout:constraintlayout", version.ref = "constraintlayout" }
 core = { module = "androidx.test:core" }
@@ -131,6 +134,7 @@ jackson-module-kotlin = { module = "com.fasterxml.jackson.module:jackson-module-
 json = { module = "org.json:json", version.ref = "json" }
 jsoup = { module = "org.jsoup:jsoup", version.ref = "jsoup" }
 junit = { module = "junit:junit", version.ref = "junit" }
+robolectric = { module = "org.robolectric:robolectric", version.ref = "robolectric" }
 junit-ktx = { module = "androidx.test.ext:junit-ktx", version.ref = "junitKtx" }
 juniversalchardet = { module = "com.github.albfernandez:juniversalchardet", version.ref = "juniversalchardet" }
 kotlin-reflect = { module = "org.jetbrains.kotlin:kotlin-reflect", version.ref = "kotlinGradlePlugin" }
@@ -206,10 +210,13 @@ ax-activity-compose = { group = "androidx.activity", name = "activity-compose", 
 ax-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecycle-runtime-ktx", version.ref = "axLifecycle" }
 ax-lifecycle-viewmodel-compose = { group = "androidx.lifecycle", name = "lifecycle-viewmodel-compose", version.ref = "axLifecycleViewModelCompose" }
 ax-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "axComposeBom" }
+ax-compose-ui-test-junit4 = { group = "androidx.compose.ui", name = "ui-test-junit4" }
+ax-compose-ui-test-manifest = { group = "androidx.compose.ui", name = "ui-test-manifest" }
 ax-compose-ui = { group = "androidx.compose.ui", name = "ui" }
 ax-compose-ui-graphics = { group = "androidx.compose.ui", name = "ui-graphics" }
 ax-compose-ui-tooling = { group = "androidx.compose.ui", name = "ui-tooling" }
 ax-compose-material3 = { group = "androidx.compose.material3", name = "material3", version.ref = "axMaterial3" }
+ax-mlkit-translate = { module = "com.google.mlkit:translate", version.ref = "mlkitTranslate" }
 ax-compose-icons-extended = { group = "androidx.compose.material", name = "material-icons-extended" }
 ax-navigation-compose = { group = "androidx.navigation", name = "navigation-compose", version.ref = "axNavigationCompose" }
 ax-profileinstaller = { group = "androidx.profileinstaller", name = "profileinstaller", version.ref = "axProfileInstaller" }

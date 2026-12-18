@@ -56,4 +56,12 @@ class AppPrefsTest {
         assertEquals("notifications_enabled", AppPrefs.KEY_NOTIFICATIONS)
         assertEquals("notifications_prompt_shown", AppPrefs.KEY_NOTIFICATIONS_PROMPT)
     }
+
+    @Test
+    fun effectsKeyConstants() {
+        assertEquals("fx_master", AppPrefs.KEY_FX_MASTER)
+        assertEquals("fx_press", AppPrefs.KEY_FX_PRESS)
+        assertEquals("fx_glow", AppPrefs.KEY_FX_GLOW)
+        assertEquals("fx_sound", AppPrefs.KEY_FX_SOUND)
+    }
 }
