@@ -216,6 +216,7 @@ internal fun SwitchRow(
     supporting: String,
     checked: Boolean,
     enabled: Boolean = true,
+    supportingMaxLines: Int = 2,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     SegmentedListItem(
@@ -227,7 +228,7 @@ internal fun SwitchRow(
         colors = settingsRowColors(),
         leadingContent = { RowIcon(icon) },
         supportingContent = {
-            Text(supporting, maxLines = 2)
+            Text(supporting, maxLines = supportingMaxLines)
         },
         trailingContent = { Switch(checked = checked, onCheckedChange = null) },
         modifier = Modifier

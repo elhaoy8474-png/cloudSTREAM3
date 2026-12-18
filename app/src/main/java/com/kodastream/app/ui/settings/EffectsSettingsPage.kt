@@ -73,6 +73,9 @@ internal fun EffectsSettingsPage(onBack: () -> Unit) {
                     supporting = stringResource(R.string.fx_sound_summary),
                     checked = fx.sound,
                     enabled = fx.master,
+                    // The one hint that needs a third line in Arabic: it names
+                    // the default and the silent-mode rule in one sentence.
+                    supportingMaxLines = 3,
                     onCheckedChange = { update(fx.copy(sound = it)) },
                 )
             }
