@@ -369,6 +369,11 @@
     <string name="cd_download_resume">استئناف التنزيل</string>
     <string name="cd_download_cancel">إلغاء التنزيل</string>
     <string name="cd_download_retry">إعادة محاولة التنزيل</string>
+    <string name="cd_download_open_page">افتح صفحة الحلقة</string>
+    <string name="cd_download_open_link">افتح الرابط الأصلي في المتصفح</string>
+    <string name="download_source_missing">هذا التنزيل ليس له صفحة تُفتح</string>
+    <string name="download_source_no_browser">لا يوجد تطبيق يفتح هذا الرابط</string>
+    <string name="download_source_browser_notice">إضافة المصدر غير موجودة، سيُفتح الرابط في المتصفح</string>
     <string name="download">تنزيل</string>
     <string name="download_season">تنزيل الموسم</string>
     <string name="download_pick_quality">اختر مصدرًا</string>

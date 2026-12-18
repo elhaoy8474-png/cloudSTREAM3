@@ -1,6 +1,10 @@
 package com.kodastream.app.ui.downloads
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.text.format.Formatter
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -49,8 +53,10 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -83,6 +89,7 @@ import androidx.compose.ui.unit.dp
 import com.kodastream.app.R
 import com.kodastream.app.ui.fx.fxPress
 import com.kodastream.app.data.DetailsArgs
+import com.kodastream.app.engine.Engine
 import com.kodastream.app.data.DownloadLocations
 import com.kodastream.app.data.DownloadStore
 import com.kodastream.app.data.DownloadStore.Download
@@ -270,6 +277,7 @@ fun DownloadsScreen(
                                 },
                                 onPlay = { play(it) },
                                 onAction = { download, action -> act(download, action) },
+                                onOpenSource = { download -> openSource(context, download, onOpenItem) },
                                 onDelete = { pendingDelete = it },
                                 onPauseAll = {
                                     group.items
@@ -503,6 +511,7 @@ private fun SeriesCard(
     onSelectGroup: (Boolean) -> Unit,
     onPlay: (Download) -> Unit,
     onAction: (Download, DownloadAction) -> Unit,
+    onOpenSource: (Download) -> Unit,
     onDelete: (List<Download>) -> Unit,
     onPauseAll: () -> Unit,
     onResumeAll: () -> Unit,
@@ -623,6 +632,7 @@ private fun SeriesCard(
                             onToggleSelection = { onToggleSelection(download.id) },
                             onPlay = { onPlay(download) },
                             onAction = { action -> onAction(download, action) },
+                            onOpenSource = { onOpenSource(download) },
                             onDelete = { onDelete(listOf(download)) },
                         )
                     }
@@ -788,6 +798,7 @@ private fun EpisodeRow(
     onToggleSelection: () -> Unit,
     onPlay: () -> Unit,
     onAction: (DownloadAction) -> Unit,
+    onOpenSource: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val badge = seasonEpisodeLabel(download.season, download.episode)
@@ -846,6 +857,7 @@ private fun EpisodeRow(
                             RoundIcon(Icons.Rounded.PlayArrow, stringResource(R.string.cd_download_resume), tint = MaterialTheme.colorScheme.secondary) {
                                 onAction(DownloadAction.RESUME)
                             }
+                            SourceIcon(download, onOpenSource)
                             RoundIcon(Icons.Rounded.Cancel, stringResource(R.string.cd_download_cancel)) {
                                 onAction(DownloadAction.CANCEL)
                             }
@@ -861,6 +873,7 @@ private fun EpisodeRow(
                                 stringResource(R.string.cd_download_retry),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             ) { onAction(DownloadAction.RETRY) }
+                            SourceIcon(download, onOpenSource)
                             RoundIcon(
                                 Icons.Rounded.Delete,
                                 stringResource(R.string.downloads_delete_file),
@@ -871,6 +884,7 @@ private fun EpisodeRow(
                             RoundIcon(Icons.Rounded.PlayArrow, stringResource(R.string.play), tint = MaterialTheme.colorScheme.secondary) {
                                 onPlay()
                             }
+                            SourceIcon(download, onOpenSource)
                             RoundIcon(
                                 Icons.Rounded.Delete,
                                 stringResource(R.string.downloads_delete_file),
@@ -907,6 +921,46 @@ private fun EpisodeRow(
                         .clip(CircleShape)
                         .background(MaterialTheme.colorScheme.secondary),
                 )
+            }
+        }
+    }
+}
+
+/**
+ * Back to where this download came from: the episode page in the app when its
+ * extension is still installed, the original page in a browser when it is not.
+ * The description says which, so a screen reader user is not surprised by the
+ * app closing.
+ */
+@Composable
+private fun SourceIcon(download: Download, onOpenSource: () -> Unit) {
+    val inBrowser = DownloadSourceAction.opensInBrowser(
+        download = download,
+        providerAvailable = Engine.provider(download.apiName) != null,
+    )
+    // A different mark for each route: the page inside the app, or the globe
+    // that means this one leaves for a browser.
+    RoundIcon(
+        if (inBrowser) Icons.Rounded.Public else Icons.Rounded.OpenInBrowser,
+        stringResource(if (inBrowser) R.string.cd_download_open_link else R.string.cd_download_open_page),
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        onClick = onOpenSource,
+    )
+}
+
+/** Runs the plan for a row: the episode page, or the browser as a fallback. */
+private fun openSource(context: Context, download: Download, onOpenItem: (DetailsArgs) -> Unit) {
+    val providerAvailable = Engine.provider(download.apiName) != null
+    when (val plan = DownloadSourceAction.plan(download, providerAvailable)) {
+        null -> Toast.makeText(context, R.string.download_source_missing, Toast.LENGTH_SHORT).show()
+        is DownloadSourcePlan.EpisodePage -> onOpenItem(plan.args)
+        is DownloadSourcePlan.Browser -> {
+            // Say it out loud before the app disappears: the extension that
+            // made this record is gone, so this opens in a browser instead.
+            Toast.makeText(context, R.string.download_source_browser_notice, Toast.LENGTH_SHORT).show()
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(plan.url))
+            if (runCatching { context.startActivity(intent) }.isFailure) {
+                Toast.makeText(context, R.string.download_source_no_browser, Toast.LENGTH_SHORT).show()
             }
         }
     }
