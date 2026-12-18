@@ -1038,7 +1038,7 @@
     <string name="fx_glow">Press glow</string>
     <string name="fx_glow_summary">A soft light blooms where you press</string>
     <string name="fx_sound">Button sound</string>
-    <string name="fx_sound_summary">A short tap sound. Off by default, and always silent in silent or vibrate mode</string>
+    <string name="fx_sound_summary">Short tap. Off by default, silent in silent or vibrate mode</string>
     <string name="settings_cat_downloads_summary">Location, network and limits</string>
     <string name="settings_cat_privacy_summary">Watch history and search history</string>
     <string name="settings_cat_extensions_summary">Video extension updates</string>

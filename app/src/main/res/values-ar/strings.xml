@@ -930,7 +930,7 @@
     <string name="fx_glow">إضاءة اللمس</string>
     <string name="fx_glow_summary">ضوء خفيف يظهر مكان الضغط</string>
     <string name="fx_sound">صوت الأزرار</string>
-    <string name="fx_sound_summary">صوت نقرة قصير. مطفأ افتراضيًا، وصامت دائمًا في الوضع الصامت أو الاهتزاز</string>
+    <string name="fx_sound_summary">نقرة قصيرة، مطفأة افتراضيًا وصامتة في الوضع الصامت</string>
     <string name="settings_cat_downloads_summary">المكان والشبكة والحدود</string>
     <string name="settings_cat_privacy_summary">سجل المشاهدة وسجل البحث</string>
     <string name="settings_cat_extensions_summary">تحديث إضافات الفيديو</string>
