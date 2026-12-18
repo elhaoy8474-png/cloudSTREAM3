@@ -1039,6 +1039,11 @@
     <string name="fx_glow_summary">A soft light blooms where you press</string>
     <string name="fx_sound">Button sound</string>
     <string name="fx_sound_summary">Short tap. Off by default, silent in silent or vibrate mode</string>
+    <string name="fx_test">Hear the sound</string>
+    <string name="fx_test_summary">Plays the tap once, so you can check it</string>
+    <string name="fx_test_off">Turn on All effects and Button sound first</string>
+    <string name="fx_test_silent">The phone is in silent or vibrate mode</string>
+    <string name="fx_test_loading">The sound is still loading, try again</string>
     <string name="settings_cat_downloads_summary">Location, network and limits</string>
     <string name="settings_cat_privacy_summary">Watch history and search history</string>
     <string name="settings_cat_extensions_summary">Video extension updates</string>

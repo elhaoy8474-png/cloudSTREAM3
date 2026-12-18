@@ -63,7 +63,7 @@ fun MangaPosterCard(
     Surface(
         modifier = modifier
             .then(if (cardWidth != null) Modifier.width(cardWidth) else Modifier)
-            .fxPress(scaleDown = 0.96f)
+            .fxPress(scaleDown = 0.94f)
             .combinedClickable(
                 interactionSource = interactionSource,
                 indication = null,

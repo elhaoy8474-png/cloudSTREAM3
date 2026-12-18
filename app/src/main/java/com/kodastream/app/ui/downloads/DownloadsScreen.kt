@@ -939,7 +939,7 @@ private fun Modifier.pressable(onClick: () -> Unit): Modifier {
     // The shared press effect, so this screen follows the same switches as the
     // rest of the app instead of keeping its own copy of the animation.
     return this
-        .fxPress(scaleDown = 0.97f)
+        .fxPress(scaleDown = 0.95f)
         .clickable(interactionSource = interaction, indication = null, onClick = onClick)
 }
 

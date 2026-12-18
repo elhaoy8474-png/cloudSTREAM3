@@ -45,7 +45,7 @@ val LocalFx = staticCompositionLocalOf { FxSettings() }
  */
 @Composable
 fun Modifier.fxPress(
-    scaleDown: Float = 0.96f,
+    scaleDown: Float = 0.93f,
     sound: Boolean = true,
 ): Modifier {
     val fx = LocalFx.current
@@ -76,12 +76,12 @@ fun Modifier.fxPress(
                 drawRect(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            glowColor.copy(alpha = 0.32f),
-                            glowColor.copy(alpha = 0.10f),
+                            glowColor.copy(alpha = 0.50f),
+                            glowColor.copy(alpha = 0.16f),
                             Color.Transparent,
                         ),
                         center = at,
-                        radius = min(size.width, size.height).coerceAtLeast(24f) * 1.3f,
+                        radius = min(size.width, size.height).coerceAtLeast(24f) * 1.5f,
                     ),
                     alpha = level,
                 )

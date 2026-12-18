@@ -37,6 +37,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.kodastream.app.R
+import com.kodastream.app.ui.fx.fxPress
 import com.kodastream.app.ui.components.RemoteImage
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.TvType
@@ -109,6 +110,7 @@ private fun CarouselItemScope.HeroCard(
         modifier = Modifier
             .fillMaxSize()
             .maskClip(MaterialTheme.shapes.extraLarge)
+            .fxPress()
             .clickable(onClick = onClick)
             .semantics(mergeDescendants = true) {},
     ) {

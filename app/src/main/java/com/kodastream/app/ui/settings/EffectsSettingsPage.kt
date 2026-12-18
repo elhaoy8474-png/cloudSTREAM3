@@ -1,8 +1,10 @@
 package com.kodastream.app.ui.settings
 
 import androidx.compose.material.icons.Icons
+import android.widget.Toast
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.runtime.Composable
@@ -14,7 +16,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import com.kodastream.app.R
 import com.kodastream.app.data.AppPrefs
+import com.kodastream.app.fx.FxPlayResult
 import com.kodastream.app.fx.FxSettings
+import com.kodastream.app.ui.fx.FxSound
 
 /**
  * The motion and sound page: one master switch over three effects that each
@@ -77,6 +81,31 @@ internal fun EffectsSettingsPage(onBack: () -> Unit) {
                     // the default and the silent-mode rule in one sentence.
                     supportingMaxLines = 3,
                     onCheckedChange = { update(fx.copy(sound = it)) },
+                )
+            }
+        }
+
+        // A tap that plays the sound on demand, and says why when it stays
+        // quiet: otherwise "the sound does nothing" has no visible reason.
+        item(key = "preview") {
+            SettingsGroup(null) {
+                NavigationRow(
+                    index = 0,
+                    count = 1,
+                    icon = Icons.Rounded.PlayCircle,
+                    title = stringResource(R.string.fx_test),
+                    supporting = stringResource(R.string.fx_test_summary),
+                    onClick = {
+                        val message = when (FxSound.play(context)) {
+                            FxPlayResult.PLAYED -> null
+                            FxPlayResult.OFF -> R.string.fx_test_off
+                            FxPlayResult.SILENT -> R.string.fx_test_silent
+                            FxPlayResult.NOT_READY -> R.string.fx_test_loading
+                        }
+                        if (message != null) {
+                            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                        }
+                    },
                 )
             }
         }

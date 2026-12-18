@@ -22,15 +22,23 @@ data class FxSettings(
 /** The phone's ringer mode, reduced to what the tap sound cares about. */
 enum class RingerMode { SILENT, VIBRATE, NORMAL }
 
+/** What a request to play the tap actually did, so the settings page can say why. */
+enum class FxPlayResult { PLAYED, OFF, SILENT, NOT_READY }
+
 object FxPolicy {
     /**
-     * The tap sound is the one effect that can surprise someone, so it needs
-     * all of these: both switches on, the phone ringing rather than silent or
-     * vibrating, and the system touch-sounds setting on.
+     * The app's own two switches are the authority; the phone's silent and
+     * vibrate modes still win over them. The system's touch-sounds setting is
+     * deliberately not consulted: it is off by default on a lot of phones, so
+     * gating on it would mean this sound never plays for most people.
      */
-    fun soundAllowed(
-        settings: FxSettings,
-        ringer: RingerMode,
-        systemTouchSounds: Boolean,
-    ): Boolean = settings.soundEnabled && ringer == RingerMode.NORMAL && systemTouchSounds
+    fun soundAllowed(settings: FxSettings, ringer: RingerMode): Boolean =
+        settings.soundEnabled && ringer == RingerMode.NORMAL
+
+    /** The same rule, reported rather than reduced to a boolean. */
+    fun soundResult(settings: FxSettings, ringer: RingerMode): FxPlayResult = when {
+        !settings.soundEnabled -> FxPlayResult.OFF
+        ringer != RingerMode.NORMAL -> FxPlayResult.SILENT
+        else -> FxPlayResult.PLAYED
+    }
 }

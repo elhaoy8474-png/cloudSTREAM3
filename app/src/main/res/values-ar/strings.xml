@@ -931,6 +931,11 @@
     <string name="fx_glow_summary">ضوء خفيف يظهر مكان الضغط</string>
     <string name="fx_sound">صوت الأزرار</string>
     <string name="fx_sound_summary">نقرة قصيرة، مطفأة افتراضيًا وصامتة في الوضع الصامت</string>
+    <string name="fx_test">اسمع الصوت</string>
+    <string name="fx_test_summary">يشغّل النقرة مرة واحدة عشان تتأكد منها</string>
+    <string name="fx_test_off">شغّل «كل المؤثرات» و«صوت الأزرار» الأول</string>
+    <string name="fx_test_silent">الهاتف في الوضع الصامت أو الاهتزاز</string>
+    <string name="fx_test_loading">الصوت لم يُحمَّل بعد، جرّب مرة أخرى</string>
     <string name="settings_cat_downloads_summary">المكان والشبكة والحدود</string>
     <string name="settings_cat_privacy_summary">سجل المشاهدة وسجل البحث</string>
     <string name="settings_cat_extensions_summary">تحديث إضافات الفيديو</string>

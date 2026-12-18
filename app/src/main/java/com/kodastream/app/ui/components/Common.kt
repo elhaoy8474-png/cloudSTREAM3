@@ -200,7 +200,7 @@ fun PosterCard(
     Surface(
         modifier = modifier
             .then(if (cardWidth != null) Modifier.width(cardWidth) else Modifier)
-            .fxPress(scaleDown = 0.96f)
+            .fxPress(scaleDown = 0.94f)
             .then(
                 if (selectionMode) {
                     Modifier.semantics { this.selected = selected }

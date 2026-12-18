@@ -43,44 +43,53 @@ class FxPolicyTest {
     }
 
     @Test
-    fun `the sound needs both switches, a ringing phone and touch sounds on`() {
+    fun `both switches and a ringing phone are enough to play`() {
         val on = FxSettings(sound = true)
-        assertTrue(FxPolicy.soundAllowed(on, RingerMode.NORMAL, systemTouchSounds = true))
+        assertTrue(FxPolicy.soundAllowed(on, RingerMode.NORMAL))
     }
 
     @Test
     fun `silent and vibrate both silence the tap`() {
         val on = FxSettings(sound = true)
-        assertFalse(FxPolicy.soundAllowed(on, RingerMode.SILENT, systemTouchSounds = true))
-        assertFalse(FxPolicy.soundAllowed(on, RingerMode.VIBRATE, systemTouchSounds = true))
-    }
-
-    @Test
-    fun `the system touch-sounds setting wins over the app switch`() {
-        val on = FxSettings(sound = true)
-        assertFalse(FxPolicy.soundAllowed(on, RingerMode.NORMAL, systemTouchSounds = false))
+        assertFalse(FxPolicy.soundAllowed(on, RingerMode.SILENT))
+        assertFalse(FxPolicy.soundAllowed(on, RingerMode.VIBRATE))
     }
 
     @Test
     fun `the master switch silences the tap even in normal mode`() {
         val off = FxSettings(master = false, sound = true)
-        assertFalse(FxPolicy.soundAllowed(off, RingerMode.NORMAL, systemTouchSounds = true))
+        assertFalse(FxPolicy.soundAllowed(off, RingerMode.NORMAL))
     }
 
     @Test
-    fun `every combination is silent unless all four conditions hold`() {
+    fun `the phone's touch-sounds setting is not part of the rule`() {
+        // Regression guard: gating on Settings.System.SOUND_EFFECTS_ENABLED
+        // meant the tap never played on phones where it defaults to off.
+        val on = FxSettings(sound = true)
+        assertTrue(FxPolicy.soundAllowed(on, RingerMode.NORMAL))
+    }
+
+    @Test
+    fun `the reported result names the reason a tap stayed quiet`() {
+        assertEquals(FxPlayResult.PLAYED, FxPolicy.soundResult(FxSettings(sound = true), RingerMode.NORMAL))
+        assertEquals(FxPlayResult.OFF, FxPolicy.soundResult(FxSettings(sound = false), RingerMode.NORMAL))
+        assertEquals(FxPlayResult.OFF, FxPolicy.soundResult(FxSettings(master = false, sound = true), RingerMode.NORMAL))
+        assertEquals(FxPlayResult.SILENT, FxPolicy.soundResult(FxSettings(sound = true), RingerMode.SILENT))
+        assertEquals(FxPlayResult.SILENT, FxPolicy.soundResult(FxSettings(sound = true), RingerMode.VIBRATE))
+    }
+
+    @Test
+    fun `every combination is silent unless both switches and the ringer agree`() {
         for (master in listOf(true, false)) {
             for (sound in listOf(true, false)) {
                 for (ringer in RingerMode.entries) {
-                    for (touch in listOf(true, false)) {
-                        val settings = FxSettings(master = master, sound = sound)
-                        val expected = master && sound && ringer == RingerMode.NORMAL && touch
-                        assertEquals(
-                            "master=$master sound=$sound ringer=$ringer touch=$touch",
-                            expected,
-                            FxPolicy.soundAllowed(settings, ringer, touch),
-                        )
-                    }
+                    val settings = FxSettings(master = master, sound = sound)
+                    val expected = master && sound && ringer == RingerMode.NORMAL
+                    assertEquals(
+                        "master=$master sound=$sound ringer=$ringer",
+                        expected,
+                        FxPolicy.soundAllowed(settings, ringer),
+                    )
                 }
             }
         }
