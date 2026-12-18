@@ -29,7 +29,7 @@ class SubtitleTranslator(context: Context) {
         targetLanguage: String,
         sourceLanguage: String?,
         onProgress: (Float) -> Unit = {},
-    ): Map<Int, String> {
+    ): Map<Int, List<String>> {
         val pending = SubtitleTranslationPlan.pending(parsed)
         if (pending.isEmpty()) return emptyMap()
 
@@ -48,7 +48,7 @@ class SubtitleTranslator(context: Context) {
                 cue.text.split("\n").count { SubtitleTextPolicy.isTranslatable(it) }
             }
             var done = 0
-            val out = LinkedHashMap<Int, String>(pending.size)
+            val out = LinkedHashMap<Int, List<String>>(pending.size)
             pending.forEach { cue ->
                 val lines = cue.text.split("\n").map { line ->
                     if (!SubtitleTextPolicy.isTranslatable(line)) {
@@ -60,7 +60,7 @@ class SubtitleTranslator(context: Context) {
                         translated
                     }
                 }
-                out[cue.index] = lines.joinToString("\n")
+                out[cue.index] = lines
             }
             return out
         } finally {
