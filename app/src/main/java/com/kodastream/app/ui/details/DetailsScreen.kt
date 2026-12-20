@@ -1225,6 +1225,8 @@ private fun DetailsContent(
     downloadSheet?.let { sheetTarget ->
         DownloadOptionsSheet(
             apiName = response.apiName,
+            seriesUrl = response.url,
+            seasonHint = selectedSeason,
             title = title,
             target = sheetTarget,
             onConfirm = { link, subtitle ->
@@ -1241,10 +1243,10 @@ private fun DetailsContent(
                 }
                 downloadSheet = null
             },
-            onConfirmSeason = { serverName, subLang ->
+            onConfirmSeason = { chosen, serverName, subLang ->
                 downloadSheet = null
                 if (sheetTarget is DownloadTarget.Season) {
-                    downloadSeason(sheetTarget.episodes, serverName, subLang)
+                    downloadSeason(chosen, serverName, subLang)
                 }
             },
             onDismiss = { downloadSheet = null },
