@@ -56,11 +56,13 @@ jobs:
             release_build=true
           fi
           if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" ]]; then
-            if [[ "$release_build" == "true" ]]; then
+            # Only a release tag has to be signed. A manual run asks for a test
+            # build someone can install, and this repo signs those on the phone.
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
               echo "::error::All ANDROID_KEYSTORE_* secrets are required for a signed release build."
               exit 1
             fi
-            echo "No signing secrets on this repo: building an unsigned APK for verification only."
+            echo "No signing secrets on this repo: building an unsigned APK for a test build."
             echo "signed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
