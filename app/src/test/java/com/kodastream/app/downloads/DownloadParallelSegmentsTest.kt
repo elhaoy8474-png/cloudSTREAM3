@@ -58,4 +58,31 @@ class DownloadParallelSegmentsTest {
         // so a name only has to be unique per index.
         assertEquals("7.part".removeSuffix(".part").toInt(), 7)
     }
+
+    @Test
+    fun everyStagedSegmentIsAppendedOnceInPlaylistOrder() {
+        val appends = stagedAppendOrder(windowStart = 10, stagedCount = 8, total = 100)
+        assertEquals((10 until 18).toList(), appends.map { it.segmentIndex })
+        assertEquals((0 until 8).toList(), appends.map { it.position })
+    }
+
+    @Test
+    fun theCursorLandsOneSegmentPastEachAppend() {
+        // Walking a window the way the downloader does. A cursor that jumps two
+        // places per file leaves the segments in between out of the file while
+        // the index still reaches the end of the playlist.
+        val appends = stagedAppendOrder(windowStart = 0, stagedCount = 8, total = 100)
+        var cursor = 0
+        for (append in appends) {
+            assertEquals(cursor, append.segmentIndex)
+            cursor = append.segmentIndex + 1
+        }
+        assertEquals(8, cursor)
+    }
+
+    @Test
+    fun aWindowNeverAppendsPastTheEndOfThePlaylist() {
+        val appends = stagedAppendOrder(windowStart = 96, stagedCount = 8, total = 100)
+        assertEquals((96 until 100).toList(), appends.map { it.segmentIndex })
+    }
 }
