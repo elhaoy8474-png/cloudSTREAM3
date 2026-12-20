@@ -103,7 +103,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.release == true
+        if: (startsWith(github.ref, 'refs/tags/v') || inputs.release == true) && steps.keystore.outputs.signed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -114,6 +114,20 @@ jobs:
               --title "cloud3 build ${GITHUB_RUN_NUMBER}" --prerelease \
               --notes "cloud3 build ${GITHUB_RUN_NUMBER}."
           fi
+
+      # A manual run on a repo without the signing secrets still needs a link
+      # that opens on a phone: publish the unsigned APK as a pre-release, to be
+      # signed with MT Manager like the earlier test builds.
+      - name: Publish unsigned test build
+        if: inputs.release == true && steps.keystore.outputs.signed != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="test-build-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" dist/*.apk --target "${GITHUB_SHA}" \
+            --title "cloud3 test build ${GITHUB_RUN_NUMBER}" --prerelease \
+            --notes "Unsigned test build of ${GITHUB_REF_NAME} (${GITHUB_SHA:0:7}). Sign it before installing."
+          gh release view "$tag" --json url -q .url
 
       # ---- only when something above failed: make the reason easy to find ----
       - name: Summarize the errors
