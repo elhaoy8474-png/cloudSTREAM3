@@ -1048,13 +1048,29 @@ private fun itemStatusLine(download: Download): String {
     val context = LocalContext.current
     return when (download.state) {
         DownloadStore.STATE_DONE -> {
-            val size = Formatter.formatFileSize(context, download.totalBytes.coerceAtLeast(download.receivedBytes))
+            // The bytes on disk, never an estimate: this is the size he checks
+            // against the file he got.
+            val size = Formatter.formatFileSize(
+                context,
+                if (download.receivedBytes > 0L) download.receivedBytes else download.totalBytes,
+            )
             stringResource(R.string.download_done) + "  •  " + size
         }
         DownloadStore.STATE_DOWNLOADING -> {
             val fraction = download.progressFraction
+            // What the bar is filling against, so a download that is nearly
+            // done can be told from one that has barely started.
+            val size = if (download.totalBytes > 0L) {
+                (if (download.totalBytesApproximate) "≈ " else "") +
+                    Formatter.formatFileSize(context, download.receivedBytes) +
+                    " / " +
+                    Formatter.formatFileSize(context, download.totalBytes)
+            } else {
+                null
+            }
             val base = if (fraction >= 0f) {
                 stringResource(R.string.download_downloading, (fraction * 100).toInt()) +
+                    (size?.let { "  •  " + it } ?: "") +
                     if (download.restartedFromZero) {
                         "  •  " + stringResource(R.string.download_restarted_from_zero)
                     } else {
