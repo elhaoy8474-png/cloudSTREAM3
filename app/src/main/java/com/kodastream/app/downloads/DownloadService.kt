@@ -483,8 +483,17 @@ class DownloadService : Service() {
                     downloadPoster(id)
                 }
                 Log.d(TAG, "runDownload(): completed successfully id=$id")
+                // The estimate that filled the bar while downloading is not
+                // the size on disk: once the file is finished, the bytes that
+                // were written are the only honest number to show.
+                DownloadStore.update(this, id) { d ->
+                    d.copy(
+                        totalBytes = d.receivedBytes,
+                        totalBytesApproximate = false,
+                        restartedFromZero = false,
+                    )
+                }
                 DownloadStore.updateState(this, id, DownloadStore.STATE_DONE)
-                DownloadStore.update(this, id) { d -> d.copy(restartedFromZero = false) }
                 updateNotification()
                 return
             } catch (e: CancellationException) {
@@ -724,9 +733,11 @@ class DownloadService : Service() {
         val playlistUrl = record.linkUrl
         var text = fetchText(playlistUrl, record)
         var mediaPlaylistUrl = playlistUrl
+        var variantBits = 0L
         if (text.contains("#EXT-X-STREAM-INF")) {
             val variantUrl = selectDownloadVariant(text, playlistUrl)
                 ?: throw IOException("No variant in the master playlist")
+            variantBits = variantBandwidth(text, playlistUrl, variantUrl)
             mediaPlaylistUrl = variantUrl
             text = fetchText(variantUrl, record)
         }
@@ -762,6 +773,20 @@ class DownloadService : Service() {
         if (DownloadLocations.shouldBlockForSpace(free, 50L * 1024 * 1024)) throw NotEnoughSpaceException()
 
         DownloadStore.update(this, id) { d -> d.copy(fileUri = uri, hlsTotal = segments.size) }
+
+        // The playlist states how long the stream runs and how fast it is
+        // encoded, so the size is known before the first segment arrives
+        // instead of only at the end. It is an estimate - flagged as one -
+        // because the segments are variable bitrate.
+        val expectedBytes = expectedHlsBytes(
+            durationSeconds = playlistDurationSeconds(text),
+            bitsPerSecond = playlistBitsPerSecond(text, variantBits),
+        )
+        if (expectedBytes > 0L) {
+            DownloadStore.update(this, id) { d ->
+                d.copy(totalBytes = expectedBytes, totalBytesApproximate = true)
+            }
+        }
 
         // The segment index on its own is not a safe resume point: the process
         // can die after a segment's bytes reached the file but before the index
@@ -859,8 +884,19 @@ class DownloadService : Service() {
                             null
                         }
                         if (staged != null) {
-                            for (offset in staged.indices) {
-                                val segmentIndex = index + offset
+                            // The whole window's landing places are worked out
+                            // before the first append: the cursor moves inside
+                            // this loop, and reading it per file made every
+                            // staged segment after the first jump two places
+                            // ahead, so the file got one run of segments and
+                            // then a hole while the cursor still reached the
+                            // end of the playlist.
+                            val appends = stagedAppendOrder(
+                                windowStart = index,
+                                stagedCount = staged.size,
+                                total = segments.size,
+                            )
+                            for (append in appends) {
                                 checkAlive(job)
                                 // Same discipline as the sequential path: the resume
                                 // point is on disk before the bytes go in.
@@ -869,13 +905,13 @@ class DownloadService : Service() {
                                     id = id,
                                     bytes = receivedBytes,
                                     total = 0L,
-                                    hlsSegment = segmentIndex,
+                                    hlsSegment = append.segmentIndex,
                                     hlsSegmentOffset = receivedBytes,
                                 )
                                 DownloadStore.flush(this)
-                                receivedBytes += appendSegmentFile(output, staged[offset])
-                                staged[offset].delete()
-                                index = segmentIndex + 1
+                                receivedBytes += appendSegmentFile(output, staged[append.position])
+                                staged[append.position].delete()
+                                index = append.segmentIndex + 1
                                 DownloadStore.updateProgress(
                                     context = this,
                                     id = id,
@@ -1586,8 +1622,76 @@ internal fun segmentPerHostCap(concurrency: Int): Int =
 internal fun segmentWindowEnd(index: Int, total: Int, concurrency: Int): Int =
     minOf(index + segmentConcurrency(concurrency) * 2, total)
 
+/**
+ * One staged segment and where it goes: [segmentIndex] is the playlist slot it
+ * belongs to, [position] its place in the staged list.
+ */
+internal data class StagedAppend(val segmentIndex: Int, val position: Int)
+
+/**
+ * The order a staged window is appended in, fixed before the first write: one
+ * entry per staged file, playlist order, starting at [windowStart]. Skipping a
+ * staged file here leaves a hole in the file while the cursor still walks past
+ * the end of the playlist, so the download finishes short and looks complete.
+ */
+internal fun stagedAppendOrder(windowStart: Int, stagedCount: Int, total: Int): List<StagedAppend> =
+    (0 until stagedCount)
+        .map { offset -> StagedAppend(segmentIndex = windowStart + offset, position = offset) }
+        .filter { it.segmentIndex < total }
+
 /** Cache file name for one staged segment. */
 internal fun segmentTempName(index: Int): String = "$index.part"
+
+/** How long the playlist says the stream runs: the sum of its segment durations. */
+internal fun playlistDurationSeconds(playlistText: String): Double =
+    playlistText.lineSequence()
+        .map { it.trim() }
+        .filter { it.startsWith("#EXTINF:") }
+        .sumOf { line ->
+            line.removePrefix("#EXTINF:").substringBefore(',').trim().toDoubleOrNull() ?: 0.0
+        }
+
+/**
+ * The stream's bitrate in bits per second: the media playlist's own
+ * `#EXT-X-BITRATE` when it states one, otherwise the bandwidth the master
+ * playlist advertised for the variant that is being downloaded.
+ */
+internal fun playlistBitsPerSecond(playlistText: String, fallbackBits: Long): Long {
+    val declared = playlistText.lineSequence()
+        .map { it.trim() }
+        .firstOrNull { it.startsWith("#EXT-X-BITRATE:") }
+        ?.removePrefix("#EXT-X-BITRATE:")
+        ?.trim()
+        ?.toLongOrNull()
+        ?.times(1000L)
+    return declared ?: fallbackBits.coerceAtLeast(0L)
+}
+
+/** The size the playlist implies: how long it runs at the bitrate it declares. */
+internal fun expectedHlsBytes(durationSeconds: Double, bitsPerSecond: Long): Long {
+    if (durationSeconds <= 0.0 || bitsPerSecond <= 0L) return 0L
+    return (durationSeconds * bitsPerSecond / 8.0).toLong()
+}
+
+/** The BANDWIDTH the master playlist lists for [variantUrl], or 0 when it is not there. */
+internal fun variantBandwidth(masterText: String, baseUrl: String, variantUrl: String): Long {
+    var pending = 0L
+    for (line in masterText.lineSequence()) {
+        val trimmed = line.trim()
+        if (trimmed.startsWith("#EXT-X-STREAM-INF")) {
+            pending = Regex("BANDWIDTH=(\\d+)").find(trimmed)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        } else if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
+            val resolved = try {
+                URI(baseUrl).resolve(trimmed).toString()
+            } catch (_: Throwable) {
+                trimmed
+            }
+            if (resolved == variantUrl) return pending
+            pending = 0L
+        }
+    }
+    return 0L
+}
 
 /**
  * Smooths a download rate for display: the newest sample gets a quarter of the
@@ -1828,5 +1932,4 @@ internal fun serverOverloadBackoffDelaySeconds(attempt: Int): Int = when (attemp
  */
 internal fun serverOverloadErrorMessage(code: Int): String =
     "Server busy (HTTP $code). Please lower 'Max concurrent downloads' in Settings."
-
 
