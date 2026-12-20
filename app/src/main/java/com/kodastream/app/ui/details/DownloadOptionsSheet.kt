@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
@@ -37,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -46,12 +48,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import android.text.format.Formatter
 import android.os.Build
 import android.widget.Toast
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.kodastream.app.R
 import com.kodastream.app.data.AppPrefs
+import com.kodastream.app.data.DownloadStore
 import com.kodastream.app.engine.Engine
 import com.lagradost.cloudstream3.Episode
 import com.lagradost.cloudstream3.SubtitleFile
@@ -98,16 +102,43 @@ private sealed interface SheetState {
 @Composable
 fun DownloadOptionsSheet(
     apiName: String,
+    seriesUrl: String,
+    seasonHint: Int?,
     title: String,
     target: DownloadTarget,
     onConfirm: (link: ExtractorLink, subtitle: SubtitleFile?) -> Unit,
-    onConfirmSeason: (serverName: String, subtitleLang: String?) -> Unit,
+    onConfirmSeason: (episodes: List<Episode>, serverName: String, subtitleLang: String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     var state by remember { mutableStateOf<SheetState>(SheetState.Loading) }
     var retryTick by remember { mutableIntStateOf(0) }
     var managerMenu by remember { mutableStateOf(false) }
+
+    // Season mode: one checkbox per episode. Anything already in the download
+    // list is marked and left unticked, so confirming never re-queues an
+    // episode that is already there.
+    val seasonRows = remember(target, apiName, seriesUrl, seasonHint) {
+        (target as? DownloadTarget.Season)?.let { season ->
+            val records = DownloadStore.current(context)
+            season.episodes.mapIndexed { index, episode ->
+                val number = episode.episode ?: index + 1
+                val record = records.firstOrNull {
+                    it.id == DownloadStore.idOf(apiName, seriesUrl, episode.season ?: seasonHint, number)
+                }
+                SeasonRow(
+                    number = number,
+                    title = episode.name,
+                    existing = record?.state,
+                    sizeBytes = record?.let { r -> r.totalBytes.coerceAtLeast(r.receivedBytes) } ?: 0L,
+                )
+            }
+        }
+    }
+    val picked = remember(target) { mutableStateMapOf<Int, Boolean>() }
+    LaunchedEffect(seasonRows) {
+        seasonRows?.forEachIndexed { index, row -> picked[index] = row.existing == null }
+    }
 
     var selectedLink by remember { mutableStateOf<ExtractorLink?>(null) }
     var selectedSub by remember { mutableStateOf<SubtitleFile?>(null) }
@@ -261,13 +292,38 @@ fun DownloadOptionsSheet(
                 }
 
                 is SheetState.Ready -> {
-                    // Scrollable list, capped so landscape never cuts it off.
+                    // One scroll surface for the whole card, so a long season
+                    // and a long server list never push the button off-screen.
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 420.dp),
+                            .heightIn(max = 480.dp),
                         contentPadding = PaddingValues(bottom = 8.dp),
                     ) {
+                        val rows = seasonRows
+                        if (rows != null) {
+                            item(key = "season-header") {
+                                SeasonHeader(
+                                    selected = rows.indices.count { picked[it] == true },
+                                    total = rows.size,
+                                    onToggleAll = { want ->
+                                        // "All" never re-adds an episode that is
+                                        // already downloaded or queued.
+                                        rows.forEachIndexed { index, row ->
+                                            picked[index] = want && row.existing == null
+                                        }
+                                    },
+                                )
+                            }
+                            itemsIndexed(rows, key = { index, _ -> "ep-$index" }) { index, row ->
+                                SeasonEpisodeRow(
+                                    row = row,
+                                    checked = picked[index] == true,
+                                    onToggle = { picked[index] = picked[index] != true },
+                                )
+                            }
+                        }
+
                         itemsIndexed(current.links, key = { index, link -> "${link.url}:$index" }) { _, link ->
                             val quality = Qualities.getStringByInt(link.quality)
                             val type = if (link.type == ExtractorLinkType.M3U8) {
@@ -436,13 +492,17 @@ fun DownloadOptionsSheet(
                             onClick = {
                                 val link = selectedLink ?: return@Button
                                 AppPrefs.setLastDownloadServer(context, link.name)
-                                if (target is DownloadTarget.Season) {
-                                    onConfirmSeason(link.name, selectedSub?.lang)
+                                val rows = seasonRows
+                                if (target is DownloadTarget.Season && rows != null) {
+                                    val chosen = target.episodes.filterIndexed { index, _ -> picked[index] == true }
+                                    if (chosen.isEmpty()) return@Button
+                                    onConfirmSeason(chosen, link.name, selectedSub?.lang)
                                 } else {
                                     onConfirm(link, selectedSub)
                                 }
                             },
-                            enabled = selectedLink != null,
+                            enabled = selectedLink != null &&
+                                (target !is DownloadTarget.Season || seasonRows == null || picked.values.any { it }),
                             modifier = Modifier.weight(1f),
                         ) {
                             Text(stringResource(R.string.download))
@@ -512,4 +572,83 @@ private fun episodeLabel(target: DownloadTarget.Single): String? {
     val season = target.season ?: return null
     val episode = target.episode ?: return null
     return String.format(Locale.ROOT, "S%02dE%02d", season, episode)
+}
+
+/** One line of the season picker: what the episode is and whether it is already here. */
+private data class SeasonRow(
+    val number: Int,
+    val title: String?,
+    val existing: String?,
+    val sizeBytes: Long,
+)
+
+/**
+ * The season picker's own header: one checkbox that ticks or clears the whole
+ * list, and how many of how many are ticked.
+ */
+@Composable
+private fun SeasonHeader(selected: Int, total: Int, onToggleAll: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(
+            checked = total > 0 && selected == total,
+            onCheckedChange = { onToggleAll(it) },
+        )
+        Spacer(Modifier.width(16.dp))
+        Text(
+            text = "$selected / $total",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/**
+ * One episode in the season picker: number, title, and - when the app already
+ * knows it - the size it took or the state it is in.
+ */
+@Composable
+private fun SeasonEpisodeRow(row: SeasonRow, checked: Boolean, onToggle: () -> Unit) {
+    val context = LocalContext.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 24.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(checked = checked, onCheckedChange = { onToggle() })
+        Spacer(Modifier.width(12.dp))
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = "E" + row.number +
+                    (row.title?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""),
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (row.existing != null || row.sizeBytes > 0L) {
+                val size = row.sizeBytes.takeIf { it > 0L }
+                    ?.let { Formatter.formatFileSize(context, it) }
+                val badge = when (row.existing) {
+                    null -> null
+                    DownloadStore.STATE_DONE -> stringResource(R.string.download_done)
+                    else -> stringResource(R.string.download_queued)
+                }
+                Text(
+                    text = listOfNotNull(badge, size).joinToString("  •  "),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
 }
