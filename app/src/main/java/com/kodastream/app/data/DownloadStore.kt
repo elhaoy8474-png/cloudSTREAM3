@@ -105,16 +105,28 @@ object DownloadStore {
          * 0% does not look stuck. Cleared once the file completes.
          */
         val restartedFromZero: Boolean = false,
+        /**
+         * True when [totalBytes] is an estimate worked out from the HLS
+         * playlist's duration and bitrate rather than a size the host stated,
+         * so the screen can say "about" instead of claiming a number.
+         */
+        val totalBytesApproximate: Boolean = false,
         val error: String? = null,
         val createdAt: Long = 0,
     ) {
         val isHls: Boolean get() = streamType == "hls"
-        /** 0f..1f while downloading, or -1 when the size is still unknown. */
+        /**
+         * 0f..1f while downloading, or -1 when the size is still unknown.
+         *
+         * Bytes are the truth whenever a total is known, so the bar fills at
+         * the rate the file actually grows. A segment count only stands in
+         * while the playlist has not told us how big the file is yet.
+         */
         val progressFraction: Float
             get() = when {
                 state == STATE_DONE -> 1f
-                isHls -> if (hlsTotal > 0) hlsSegment.toFloat() / hlsTotal else -1f
                 totalBytes > 0 -> receivedBytes.toFloat() / totalBytes
+                isHls -> if (hlsTotal > 0) hlsSegment.toFloat() / hlsTotal else -1f
                 else -> -1f
             }
 
