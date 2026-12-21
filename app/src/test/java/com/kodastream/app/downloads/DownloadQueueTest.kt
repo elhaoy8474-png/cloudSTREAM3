@@ -7,7 +7,12 @@ import org.junit.Test
 
 class DownloadQueueTest {
 
-    private fun createDownload(id: String, state: String = DownloadStore.STATE_QUEUED): DownloadStore.Download {
+    private fun createDownload(
+        id: String,
+        state: String = DownloadStore.STATE_QUEUED,
+        createdAt: Long = 0L,
+        episode: Int? = null,
+    ): DownloadStore.Download {
         return DownloadStore.Download(
             id = id,
             apiName = "provider",
@@ -16,6 +21,8 @@ class DownloadQueueTest {
             fileName = "$id.mp4",
             linkUrl = "https://example.com/video/$id.mp4",
             state = state,
+            episode = episode,
+            createdAt = createdAt,
         )
     }
 
@@ -95,5 +102,53 @@ class DownloadQueueTest {
             availableSlots = 0,
         )
         assertTrue(selected.isEmpty())
+    }
+
+    @Test
+    fun queueStartsInTheOrderEpisodesWereAdded() {
+        // The store hands the list over newest-first, which is how a paused episode
+        // used to make the queue jump to the last episode added.
+        val storeOrder = (16 downTo 4).map { episode ->
+            createDownload(
+                id = "ep$episode",
+                createdAt = episode.toLong(),
+                episode = episode,
+            )
+        }
+        val selected = selectQueuedCandidates(
+            queued = storeOrder,
+            activeIds = emptySet(),
+            availableSlots = 1,
+        )
+        assertEquals(1, selected.size)
+        assertEquals("ep4", selected[0].id)
+    }
+
+    @Test
+    fun aBatchQueuedInOneMillisecondStillStartsInEpisodeOrder() {
+        val storeOrder = (16 downTo 4).map { episode ->
+            createDownload(id = "ep$episode", createdAt = 1_000L, episode = episode)
+        }
+        val selected = selectQueuedCandidates(
+            queued = storeOrder,
+            activeIds = emptySet(),
+            availableSlots = 3,
+        )
+        assertEquals(listOf("ep4", "ep5", "ep6"), selected.map { it.id })
+    }
+
+    @Test
+    fun pausingOneEpisodeHandsTheSlotToTheNextInQueueOrder() {
+        val items = listOf(
+            createDownload("ep16", createdAt = 16L, episode = 16),
+            createDownload("ep5", createdAt = 5L, episode = 5),
+            createDownload("ep4", state = DownloadStore.STATE_PAUSED, createdAt = 4L, episode = 4),
+        )
+        val selected = selectQueuedCandidates(
+            queued = items,
+            activeIds = emptySet(),
+            availableSlots = 1,
+        )
+        assertEquals("ep5", selected[0].id)
     }
 }

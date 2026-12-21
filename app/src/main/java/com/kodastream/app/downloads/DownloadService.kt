@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.kodastream.app.R
 import com.kodastream.app.data.AppPrefs
@@ -49,16 +50,21 @@ import okhttp3.Dispatcher
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.EOFException
 import java.io.File
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.io.OutputStream
+import java.net.SocketException
 import java.net.URI
+import java.net.UnknownHostException
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.CipherInputStream
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import javax.net.ssl.SSLException
 
 /**
  * The download engine: a small dataSync foreground service that keeps
@@ -80,6 +86,16 @@ class DownloadService : Service() {
 
         /** One pump per burst: network callbacks arrive in flurries on a busy link. */
         private const val PUMP_DEBOUNCE_MS = 250L
+
+        /**
+         * How long a download parked on a dead link waits before it tries again.
+         * Nothing is lost by waiting: the network callback starts it the moment the
+         * link is back, and this is only the fallback for a link that never says so.
+         */
+        private const val NETWORK_RECHECK_MS = 20_000L
+
+        /** The wake lock is renewed on every pump, so it only needs to outlive one gap. */
+        private const val WAKE_LOCK_TIMEOUT_MS = 60L * 60L * 1_000L
 
         const val ACTION_START = "com.kodastream.app.downloads.START"
         const val ACTION_PAUSE = "com.kodastream.app.downloads.PAUSE"
@@ -111,6 +127,7 @@ class DownloadService : Service() {
     private var lastNotificationSignature: String? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallbackRegistered = false
+    private var wakeLock: PowerManager.WakeLock? = null
 
     // Pumps run here, never on the caller's thread: the network callback and the
     // preference listener both fire on the main thread, and a pump reads
@@ -207,8 +224,8 @@ class DownloadService : Service() {
         return app.baseClient.newBuilder()
             .apply {
                 api?.getVideoInterceptor(link)?.let { addInterceptor(it) }
-                connectTimeout(Duration.ofSeconds(60))
-                readTimeout(Duration.ofSeconds(120))
+                connectTimeout(Duration.ofSeconds(20))
+                readTimeout(Duration.ofSeconds(30))
             }
             .build()
     }
@@ -333,6 +350,7 @@ class DownloadService : Service() {
     }
 
     override fun onDestroy() {
+        releaseWakeLock()
         DownloadStore.flush(this)
         AppPrefs.prefs(this).unregisterOnSharedPreferenceChangeListener(prefListener)
         if (networkCallbackRegistered) {
@@ -371,9 +389,18 @@ class DownloadService : Service() {
     /** Starts queued work up to the concurrency limit, then stops when idle. */
     private fun pump() {
         synchronized(active) {
-            // A service restart adopts records stuck mid-download.
+            val now = System.currentTimeMillis()
+            // A restart, a killed service or a link that came back leaves records that
+            // should be running but have no job behind them. Adopt them here: a network
+            // failure is unfinished work, not a dead download.
             DownloadStore.current(this)
-                .filter { it.state == DownloadStore.STATE_DOWNLOADING && it.id !in active }
+                .filter {
+                    it.id !in active && (
+                        it.state == DownloadStore.STATE_DOWNLOADING ||
+                            (it.state == DownloadStore.STATE_FAILED &&
+                                it.failureKind == DownloadStore.FAILURE_NETWORK)
+                        )
+                }
                 .forEach { DownloadStore.updateState(this, it.id, DownloadStore.STATE_QUEUED) }
 
             // Keep one resume job pending while there is work, so a reboot or a
@@ -383,7 +410,9 @@ class DownloadService : Service() {
             val wifiOnly = AppPrefs.downloadWifiOnly(this)
             val max = AppPrefs.downloadMaxConcurrent(this)
             val onWifi = isOnWifi()
-            val queuedItems = DownloadStore.current(this).filter { it.state == DownloadStore.STATE_QUEUED }
+            // A parked item is only ready once its delay is up; retryAt 0 means ready.
+            val queuedItems = DownloadStore.current(this)
+                .filter { it.state == DownloadStore.STATE_QUEUED && it.retryAt <= now }
 
             Log.d(
                 TAG,
@@ -395,6 +424,7 @@ class DownloadService : Service() {
                     Log.d(TAG, "pump(): cancelling active downloads because Wi-Fi only is required and Wi-Fi is lost")
                     active.values.toList().forEach { it.cancel() }
                 }
+                releaseWakeLock()
                 updateNotification()
                 return
             }
@@ -409,7 +439,14 @@ class DownloadService : Service() {
 
                 for (download in toStart) {
                     Log.d(TAG, "pump(): starting queued download id=${download.id}")
-                    DownloadStore.updateState(this, download.id, DownloadStore.STATE_DOWNLOADING)
+                    DownloadStore.update(this, download.id) {
+                        it.copy(
+                            state = DownloadStore.STATE_DOWNLOADING,
+                            retryAt = 0L,
+                            failureKind = null,
+                            error = null,
+                        )
+                    }
                     active[download.id] = scope.launch {
                         try {
                             runDownload(download.id)
@@ -418,7 +455,18 @@ class DownloadService : Service() {
                             throw e
                         } catch (t: Throwable) {
                             Log.e(TAG, "Download failed for ${download.id}: ${t.message}", t)
-                            DownloadStore.updateState(this@DownloadService, download.id, DownloadStore.STATE_FAILED, t.message)
+                            val kind = if (isNetworkError(t)) {
+                                DownloadStore.FAILURE_NETWORK
+                            } else {
+                                DownloadStore.FAILURE_OTHER
+                            }
+                            DownloadStore.updateState(
+                                this@DownloadService,
+                                download.id,
+                                DownloadStore.STATE_FAILED,
+                                t.message,
+                                kind,
+                            )
                         } finally {
                             synchronized(active) {
                                 active.remove(download.id)
@@ -429,9 +477,10 @@ class DownloadService : Service() {
                 }
             }
 
-            val anyQueued = DownloadStore.current(this).any { it.state == DownloadStore.STATE_QUEUED }
-            if (active.isEmpty() && !anyQueued) {
+            val waiting = DownloadStore.current(this).filter { it.state == DownloadStore.STATE_QUEUED }
+            if (active.isEmpty() && waiting.isEmpty()) {
                 Log.d(TAG, "pump(): idle and no queued items, stopping foreground service")
+                releaseWakeLock()
                 DownloadStore.flush(this)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 if (::notifications.isInitialized) {
@@ -439,6 +488,15 @@ class DownloadService : Service() {
                 }
                 stopSelf()
             } else {
+                holdWakeLock()
+                // Come back when the earliest parked item is due again. A network
+                // callback is quicker, this is the fallback when one never arrives.
+                waiting.map { it.retryAt }
+                    .filter { it > now }
+                    .minOrNull()
+                    ?.let { due ->
+                        pumpHandler?.postDelayed({ requestPump() }, (due - now).coerceAtLeast(1_000L))
+                    }
                 updateNotification()
             }
         }
@@ -504,7 +562,13 @@ class DownloadService : Service() {
                 throw e
             } catch (e: NotEnoughSpaceException) {
                 Log.e(TAG, "runDownload(): not enough space for id=$id", e)
-                DownloadStore.updateState(this, id, DownloadStore.STATE_FAILED, getString(R.string.download_error_space))
+                DownloadStore.updateState(
+                    this,
+                    id,
+                    DownloadStore.STATE_FAILED,
+                    getString(R.string.download_error_space),
+                    DownloadStore.FAILURE_SPACE,
+                )
                 updateNotification()
                 return
             } catch (e: ServerOverloadException) {
@@ -524,6 +588,7 @@ class DownloadService : Service() {
                         id,
                         DownloadStore.STATE_FAILED,
                         serverOverloadErrorMessage(e.code),
+                        DownloadStore.FAILURE_SERVER,
                     )
                     updateNotification()
                     return
@@ -543,8 +608,16 @@ class DownloadService : Service() {
                 Log.w(TAG, "runDownload(): attempt $attempt failed for id=$id: ${t.message}")
                 if (AppPrefs.downloadWifiOnly(this) && !isOnWifi()) {
                     Log.d(TAG, "runDownload(): Wi-Fi lost for id=$id, re-queuing")
-                    DownloadStore.updateState(this, id, DownloadStore.STATE_QUEUED)
-                    updateNotification()
+                    parkForRetry(id, "wifi")
+                    return
+                }
+                // A link that is down is not a failed download. Waiting costs nothing
+                // and keeps the attempt budget for errors that are the host's fault.
+                // Without this a dropout longer than the budget ended the download for
+                // good, and nothing in the app brought it back by itself.
+                if (!hasInternet() || isNetworkError(t)) {
+                    Log.d(TAG, "runDownload(): no usable network for id=$id, parking until it returns")
+                    parkForRetry(id, "network")
                     return
                 }
                 // A drop that advanced the file is not a failed attempt: keep
@@ -560,7 +633,13 @@ class DownloadService : Service() {
                 attempt++
                 if (attempt >= 5) {
                     Log.e(TAG, "runDownload(): max attempts reached for id=$id", t)
-                    DownloadStore.updateState(this, id, DownloadStore.STATE_FAILED, t.message ?: t.javaClass.simpleName)
+                    DownloadStore.updateState(
+                        this,
+                        id,
+                        DownloadStore.STATE_FAILED,
+                        t.message ?: t.javaClass.simpleName,
+                        DownloadStore.FAILURE_OTHER,
+                    )
                     updateNotification()
                     return
                 }
@@ -580,6 +659,55 @@ class DownloadService : Service() {
 
     private fun checkAlive(job: Job?) {
         if (job != null && !job.isActive) throw CancellationException("download stopped")
+    }
+
+    /**
+     * Puts a download back in the queue instead of counting the attempt as failed.
+     * The pump starts it again when the delay is up, and a network callback starts
+     * it the moment the link is back, so a dropout of any length costs nothing.
+     */
+    private fun parkForRetry(id: String, reason: String) {
+        val retryAt = System.currentTimeMillis() + NETWORK_RECHECK_MS
+        DownloadStore.update(this, id) {
+            it.copy(
+                state = DownloadStore.STATE_QUEUED,
+                retryAt = retryAt,
+                failureKind = null,
+                error = null,
+                bytesPerSecond = 0L,
+            )
+        }
+        DownloadStore.flush(this)
+        Log.d(TAG, "parkForRetry(): id=$id reason=$reason, next try in ${NETWORK_RECHECK_MS / 1_000}s")
+        updateNotification()
+        pumpHandler?.postDelayed({ requestPump() }, NETWORK_RECHECK_MS)
+    }
+
+    /** True when the active network claims internet access at all. */
+    private fun hasInternet(): Boolean {
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return true
+        val network = manager.activeNetwork ?: return false
+        val caps = manager.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    /**
+     * A foreground service does not keep the CPU awake on its own: with the screen
+     * off a transfer can sit between packets and look stuck. The lock is renewed on
+     * every pump and dropped as soon as the queue goes idle.
+     */
+    private fun holdWakeLock() {
+        val manager = getSystemService(PowerManager::class.java) ?: return
+        val lock = wakeLock ?: manager
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "kodastream:downloads")
+            .apply { setReferenceCounted(false) }
+            .also { wakeLock = it }
+        if (!lock.isHeld) lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
     }
 
     /** One file of bytes: streams to the target and resumes with HTTP Range. */
@@ -882,7 +1010,9 @@ class DownloadService : Service() {
                     DownloadStore.flush(this)
                 }
 
-                if (segmentPool != null) {
+                var pooled = segmentPool != null
+                if (pooled && segmentPool != null) {
+                    try {
                     // Rolling pipeline. [index] is the append cursor and the
                     // lookahead slides with it, so there is no batch boundary to
                     // idle at. A segment that lands out of order waits in
@@ -1006,7 +1136,23 @@ class DownloadService : Service() {
                         }
                     }
                     commitResumePoint(segments.size, receivedBytes)
-                } else {
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: ServerOverloadException) {
+                        // The host is overloaded, not the pool: the download-level backoff owns it.
+                        throw e
+                    } catch (t: Throwable) {
+                        // One bad segment used to unwind the whole download and spend an
+                        // attempt. Now the staged files are dropped and the same run
+                        // finishes on one connection, so a flaky link degrades instead of
+                        // failing. Anything that stops the single connection too still
+                        // reaches the retry loop, which parks it until the link is back.
+                        logWarning(TAG, "Segment pool failed (${t.message}); continuing on one connection")
+                        tempDir.deleteRecursively()
+                        pooled = false
+                    }
+                }
+                if (!pooled) {
                     // One connection: fetch and append a segment at a time.
                     while (index < segments.size) {
                         checkAlive(job)
@@ -1533,6 +1679,7 @@ class DownloadService : Service() {
             hasQueued = queued > 0,
             wifiOnly = wifiOnly,
             onWifi = onWifi,
+            hasNetwork = hasInternet(),
         )
 
         when (notifState) {
@@ -1542,6 +1689,13 @@ class DownloadService : Service() {
                     builder.setContentTitle(first.title)
                 }
                 builder.setContentText(getString(R.string.download_waiting_wifi))
+            }
+            DownloadNotificationState.WAITING_FOR_NETWORK -> {
+                val first = running.firstOrNull() ?: all.firstOrNull { it.state == DownloadStore.STATE_QUEUED }
+                if (first != null) {
+                    builder.setContentTitle(first.title)
+                }
+                builder.setContentText(getString(R.string.download_waiting_network))
             }
             DownloadNotificationState.DOWNLOADING -> {
                 val first = running.first()
@@ -1607,6 +1761,7 @@ class DownloadService : Service() {
             hasQueued = queued > 0,
             wifiOnly = AppPrefs.downloadWifiOnly(this),
             onWifi = isOnWifi(),
+            hasNetwork = hasInternet(),
         )
         val first = running.firstOrNull() ?: all.firstOrNull { it.state == DownloadStore.STATE_QUEUED }
         val percent = first?.progressFraction?.takeIf { it >= 0f }?.let { (it * 100).toInt() } ?: -1
@@ -1637,6 +1792,18 @@ internal fun resumeDecision(startOffset: Long, responseCode: Int): ResumeAction 
 /** True when a failed attempt left more on disk than the previous failure did. */
 internal fun downloadAdvanced(lastBytes: Long, lastSegment: Int, bytes: Long, segment: Int): Boolean =
     bytes > lastBytes || segment > lastSegment
+
+/**
+ * True for the failures a lost, flapping or suspended link produces. These are
+ * worth waiting out rather than spending the attempt budget on, and they are the
+ * ones that must never leave a download marked failed.
+ */
+internal fun isNetworkError(t: Throwable): Boolean =
+    t is UnknownHostException ||
+        t is SocketException ||
+        t is InterruptedIOException ||
+        t is SSLException ||
+        t is EOFException
 
 /** One small range request tells us whether a direct file can come in pieces. */
 internal class RangeProbe(val supported: Boolean, val total: Long)
@@ -1987,6 +2154,7 @@ private fun extractVariantUrl(variant: HlsPlaylistParser.Variant): String? {
 enum class DownloadNotificationState {
     IDLE,
     WAITING_FOR_WIFI,
+    WAITING_FOR_NETWORK,
     DOWNLOADING,
     QUEUED,
 }
@@ -2000,9 +2168,13 @@ internal fun resolveDownloadNotificationState(
     hasQueued: Boolean,
     wifiOnly: Boolean,
     onWifi: Boolean,
+    hasNetwork: Boolean = true,
 ): DownloadNotificationState {
     if (wifiOnly && !onWifi && (hasRunning || hasQueued)) {
         return DownloadNotificationState.WAITING_FOR_WIFI
+    }
+    if (!hasNetwork && (hasRunning || hasQueued)) {
+        return DownloadNotificationState.WAITING_FOR_NETWORK
     }
     if (hasRunning) {
         return DownloadNotificationState.DOWNLOADING
@@ -2038,6 +2210,10 @@ internal fun calculateAvailableSlots(maxConcurrent: Int, activeCount: Int): Int 
  * Pure helper filtering queued downloads to pick candidates ready to start:
  * only items with STATE_QUEUED and not already in the active jobs set,
  * limited to availableSlots.
+ *
+ * The store keeps records newest-first, which is right for the list on screen and
+ * wrong for the queue: taking from the front started the last episode added. The
+ * queue walks itself in [queuedOrder] instead.
  */
 internal fun selectQueuedCandidates(
     queued: List<DownloadStore.Download>,
@@ -2047,8 +2223,21 @@ internal fun selectQueuedCandidates(
     if (availableSlots <= 0) return emptyList()
     return queued
         .filter { it.state == DownloadStore.STATE_QUEUED && it.id !in activeIds }
+        .sortedWith(queuedOrder)
         .take(availableSlots)
 }
+
+/**
+ * The order the queue is walked in: whatever was queued first starts first, and a
+ * batch queued in the same millisecond falls back to season and episode number.
+ */
+internal val queuedOrder: Comparator<DownloadStore.Download> =
+    compareBy(
+        { it.createdAt },
+        { it.season ?: 0 },
+        { it.episode ?: 0 },
+        { it.id },
+    )
 
 /**
  * Pure helper to determine if an HTTP status code indicates server overload / rate limiting.

@@ -27,17 +27,25 @@ class DownloadResumeWorker(
 
     override suspend fun doWork(): Result {
         val unfinished = hasUnfinishedDownloads(DownloadStore.current(applicationContext))
-        if (!unfinished) return Result.success()
+        if (!unfinished) {
+            // The queue drained: the next download needs a fresh job of its own.
+            DownloadResume.onWorkFinished()
+            return Result.success()
+        }
         // Background start limits can still refuse the service; WorkManager
         // backs off and tries again. After a few tries stop and leave it to the
         // next time the app is opened.
-        if (runAttemptCount > 5) {
+        if (runAttemptCount >= MAX_ATTEMPTS) {
             Log.w(TAG, "doWork(): giving up after $runAttemptCount attempts")
+            DownloadResume.onWorkFinished()
             return Result.success()
         }
         return try {
             DownloadService.ensure(applicationContext)
-            Result.success()
+            // Stay armed while the queue still has work: if the service dies again
+            // before the queue drains, this job is the way back, not only the next
+            // time the app is opened.
+            Result.retry()
         } catch (t: Throwable) {
             Log.w(TAG, "doWork(): could not start the download service", t)
             Result.retry()
@@ -46,6 +54,9 @@ class DownloadResumeWorker(
 
     private companion object {
         const val TAG = "DownloadResumeWorker"
+
+        /** Exponential backoff, so this covers roughly a day before handing over. */
+        const val MAX_ATTEMPTS = 10
     }
 }
 
@@ -60,6 +71,15 @@ object DownloadResume {
 
     @Volatile
     private var scheduled = false
+
+    /**
+     * The resume job finished or gave up. The flag has to fall so the next
+     * unfinished queue gets a job of its own; without this the safety net was
+     * spent after the first download of a session.
+     */
+    fun onWorkFinished() {
+        scheduled = false
+    }
 
     fun sync(context: Context, unfinished: Boolean) {
         if (unfinished == scheduled) return
@@ -103,7 +123,12 @@ object DownloadResume {
 /** True when the queue holds work that should be running. */
 internal fun hasUnfinishedDownloads(downloads: List<DownloadStore.Download>): Boolean =
     downloads.any {
-        it.state == DownloadStore.STATE_QUEUED || it.state == DownloadStore.STATE_DOWNLOADING
+        it.state == DownloadStore.STATE_QUEUED ||
+            it.state == DownloadStore.STATE_DOWNLOADING ||
+            // A download that stopped because the link died is unfinished work, not a
+            // dead one: it comes back by itself once there is a network again.
+            (it.state == DownloadStore.STATE_FAILED &&
+                it.failureKind == DownloadStore.FAILURE_NETWORK)
     }
 
 /**

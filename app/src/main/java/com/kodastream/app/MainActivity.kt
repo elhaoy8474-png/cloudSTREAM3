@@ -39,6 +39,7 @@ import com.kodastream.app.data.AppPrefs
 import com.kodastream.app.data.DownloadStore
 import com.kodastream.app.downloads.DownloadMigration
 import com.kodastream.app.downloads.DownloadService
+import com.kodastream.app.downloads.hasUnfinishedDownloads
 import com.kodastream.app.engine.AppBootstrap
 import com.kodastream.app.push.Push
 import com.kodastream.app.ui.AppRoot
@@ -83,11 +84,8 @@ class MainActivity : AppCompatActivity() {
         // One-time: older downloads move into their title folders.
         lifecycleScope.launch(Dispatchers.IO) { DownloadMigration.run(this@MainActivity) }
 
-        // Interrupted and queued downloads resume where they left off.
-        if (DownloadStore.current(this).any {
-                it.state == DownloadStore.STATE_QUEUED || it.state == DownloadStore.STATE_DOWNLOADING
-            }
-        ) {
+        // Interrupted, queued and network-failed downloads resume where they left off.
+        if (hasUnfinishedDownloads(DownloadStore.current(this))) {
             DownloadService.ensure(this)
         }
 

@@ -37,6 +37,15 @@ object DownloadStore {
     const val STATE_FAILED = "failed"
     const val STATE_DONE = "done"
 
+    /**
+     * Why an item ended up failed. Only [FAILURE_NETWORK] is retried on its own;
+     * the rest need the user, because repeating them just burns data.
+     */
+    const val FAILURE_NETWORK = "network"
+    const val FAILURE_SPACE = "space"
+    const val FAILURE_SERVER = "server"
+    const val FAILURE_OTHER = "other"
+
     data class Download(
         /** idOf(): provider|details url|season|episode - matches the watched-store granularity. */
         val id: String,
@@ -112,6 +121,18 @@ object DownloadStore {
          */
         val totalBytesApproximate: Boolean = false,
         val error: String? = null,
+        /**
+         * The kind of failure behind [error], or null when the item is not failed.
+         * A network failure is not a dead download: it is picked up again as soon
+         * as there is a link, without the user tapping anything.
+         */
+        val failureKind: String? = null,
+        /**
+         * Epoch milliseconds before which a parked item must not be started again.
+         * 0 means "ready now". A download that lost its network is parked rather
+         * than failed, so the queue owns bringing it back.
+         */
+        val retryAt: Long = 0L,
         val createdAt: Long = 0,
     ) {
         val isHls: Boolean get() = streamType == "hls"
@@ -192,11 +213,21 @@ object DownloadStore {
     }
 
     /** State transitions (QUEUED->DOWNLOADING, DOWNLOADING->PAUSED, etc.) persist synchronously without debounce. */
-    fun updateState(context: Context, id: String, newState: String, error: String? = null) {
+    fun updateState(
+        context: Context,
+        id: String,
+        newState: String,
+        error: String? = null,
+        failureKind: String? = null,
+    ) {
         synchronized(this) {
             appContext = context.applicationContext
             val next = current(context).map {
-                if (it.id == id) it.copy(state = newState, error = error) else it
+                if (it.id == id) {
+                    it.copy(state = newState, error = error, failureKind = failureKind)
+                } else {
+                    it
+                }
             }
             publish(context, next)
         }
