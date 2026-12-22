@@ -396,6 +396,8 @@
     <string name="download_fraction">%1$d%%</string>
     <string name="download_received">%1$s received</string>
     <string name="download_link_expired">Link expired, add it again</string>
+    <string name="download_link_expired_retry">Link expired, tap retry to renew</string>
+    <string name="download_error_stalled">Download is not progressing, try again</string>
     <string name="downloads_empty_title">No downloads yet</string>
     <string name="downloads_empty_hint">Download episodes and movies to watch them offline.</string>
     <string name="downloads_delete_all">Delete all downloads</string>

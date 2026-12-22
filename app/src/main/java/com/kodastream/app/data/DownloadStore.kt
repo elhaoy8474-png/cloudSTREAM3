@@ -133,6 +133,17 @@ object DownloadStore {
          * than failed, so the queue owns bringing it back.
          */
         val retryAt: Long = 0L,
+        /**
+         * Epoch milliseconds when [linkUrl] was last minted from the provider. 0 means
+         * the link is the one captured when the download was queued, which may already
+         * be hours old by the time the episode's turn comes.
+         */
+        val linkRefreshedAt: Long = 0L,
+        /**
+         * Consecutive 20-second waits with no byte written. Reset the moment progress
+         * moves, so a download that keeps failing on a live network cannot wait forever.
+         */
+        val stalledParks: Int = 0,
         val createdAt: Long = 0,
     ) {
         val isHls: Boolean get() = streamType == "hls"

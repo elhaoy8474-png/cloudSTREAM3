@@ -24,9 +24,11 @@ import com.kodastream.app.R
 import com.kodastream.app.data.AppPrefs
 import com.kodastream.app.data.DownloadLocations
 import com.kodastream.app.data.DownloadStore
+import com.kodastream.app.engine.AppBootstrap
 import com.kodastream.app.engine.Engine
 import android.util.Log
 import com.lagradost.cloudstream3.USER_AGENT
+import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -59,6 +61,7 @@ import java.net.SocketException
 import java.net.URI
 import java.net.UnknownHostException
 import java.time.Duration
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.CipherInputStream
@@ -96,6 +99,24 @@ class DownloadService : Service() {
 
         /** The wake lock is renewed on every pump, so it only needs to outlive one gap. */
         private const val WAKE_LOCK_TIMEOUT_MS = 60L * 60L * 1_000L
+
+        /** How many fresh links one run may ask the provider for before it gives up. */
+        private const val MAX_LINK_REFRESHES = 3
+
+        /** A provider call for a fresh link must not hold the queue for minutes. */
+        private const val REFRESH_TIMEOUT_MS = 60_000L
+
+        /**
+         * A link minted this long ago is treated as stale even if it has not failed
+         * yet: a season queued at once keeps URLs that were signed hours earlier.
+         */
+        private const val LINK_MAX_AGE_MS = 30L * 60L * 1_000L
+
+        /**
+         * Thirty 20-second waits is ten minutes without a single byte while the
+         * network is up. That is not a dropout, and waiting hides it forever.
+         */
+        private const val MAX_STALLED_PARKS = 30
 
         const val ACTION_START = "com.kodastream.app.downloads.START"
         const val ACTION_PAUSE = "com.kodastream.app.downloads.PAUSE"
@@ -238,6 +259,9 @@ class DownloadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // Extensions are what mint and sign the links, and the service can be started
+        // without the app (boot, a resume job), where nothing else has loaded them yet.
+        AppBootstrap.start(this)
         notifications = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -527,20 +551,34 @@ class DownloadService : Service() {
         // Transient failures retry quietly; the user only sees "failed" after
         // several attempts. State changes made meanwhile end the run.
         var attempt = 0
+        var refreshes = 0
         var overloadAttempt = 0
         var lastReceivedBytes = record.receivedBytes
         var lastHlsSegment = record.hlsSegment
 
+        // A season queued at once keeps links that were signed when it was added, and
+        // by the time a late episode starts the signature can be hours old. Mint a
+        // fresh one now, the way the player does; the stored link stays as the fallback.
+        val linkAge = System.currentTimeMillis() - record.linkRefreshedAt
+        if (!record.data.isNullOrBlank() &&
+            (record.linkRefreshedAt == 0L || linkAge > LINK_MAX_AGE_MS)
+        ) {
+            refreshLink(id)
+        }
+
         while (true) {
+            // The record changes under us: a refresh swaps the link, and the container
+            // that link serves decides which downloader runs and what is left to fetch.
+            val latest = DownloadStore.find(this, id) ?: return
             try {
                 coroutineScope {
-                    if (record.isHls) downloadHls(id, job)
+                    if (latest.isHls) downloadHls(id, job)
                     else downloadDirect(id, job)
                 }
-                if (record.subUrl != null && DownloadStore.find(this, id)?.subtitleUri == null) {
+                if (latest.subUrl != null && DownloadStore.find(this, id)?.subtitleUri == null) {
                     downloadSubtitle(id)
                 }
-                if (record.posterUrl != null && DownloadStore.find(this, id)?.posterUri == null) {
+                if (latest.posterUrl != null && DownloadStore.find(this, id)?.posterUri == null) {
                     downloadPoster(id)
                 }
                 Log.d(TAG, "runDownload(): completed successfully id=$id")
@@ -560,6 +598,25 @@ class DownloadService : Service() {
             } catch (e: CancellationException) {
                 Log.d(TAG, "runDownload(): cancelled id=$id")
                 throw e
+            } catch (e: LinkExpiredException) {
+                // Retrying this URL can never work. Ask the provider for a fresh one and
+                // carry on from the saved segment or byte offset instead of telling him
+                // to add the episode again.
+                Log.w(TAG, "runDownload(): link expired for id=$id (HTTP ${e.code})")
+                if (refreshes < MAX_LINK_REFRESHES && refreshLink(id)) {
+                    refreshes++
+                    Log.d(TAG, "runDownload(): refreshed the link for id=$id, continuing")
+                    continue
+                }
+                DownloadStore.updateState(
+                    this,
+                    id,
+                    DownloadStore.STATE_FAILED,
+                    "HTTP ${e.code}",
+                    DownloadStore.FAILURE_OTHER,
+                )
+                updateNotification()
+                return
             } catch (e: NotEnoughSpaceException) {
                 Log.e(TAG, "runDownload(): not enough space for id=$id", e)
                 DownloadStore.updateState(
@@ -616,8 +673,27 @@ class DownloadService : Service() {
                 // Without this a dropout longer than the budget ended the download for
                 // good, and nothing in the app brought it back by itself.
                 if (!hasInternet() || isNetworkError(t)) {
+                    val parks = DownloadStore.find(this, id)?.stalledParks ?: 0
+                    // Ten minutes of connection-level failures while the network is up
+                    // is not a dropout. Try one fresh link, then stop hiding it behind a
+                    // 0 percent bar: an error he can act on is better than a silent wait.
+                    if (parks >= MAX_STALLED_PARKS && hasInternet()) {
+                        Log.w(TAG, "runDownload(): $parks parks with no progress for id=$id")
+                        if (refreshLink(id)) {
+                            continue
+                        }
+                        DownloadStore.updateState(
+                            this,
+                            id,
+                            DownloadStore.STATE_FAILED,
+                            getString(R.string.download_error_stalled),
+                            DownloadStore.FAILURE_OTHER,
+                        )
+                        updateNotification()
+                        return
+                    }
                     Log.d(TAG, "runDownload(): no usable network for id=$id, parking until it returns")
-                    parkForRetry(id, "network")
+                    parkForRetry(id, "network", countStall = true)
                     return
                 }
                 // A drop that advanced the file is not a failed attempt: keep
@@ -629,6 +705,9 @@ class DownloadService : Service() {
                     attempt = 0
                     lastReceivedBytes = currentBytes
                     lastHlsSegment = currentSegment
+                    if ((current?.stalledParks ?: 0) > 0) {
+                        DownloadStore.update(this, id) { it.copy(stalledParks = 0) }
+                    }
                 }
                 attempt++
                 if (attempt >= 5) {
@@ -657,6 +736,20 @@ class DownloadService : Service() {
 
     internal class ServerOverloadException(val code: Int) : IOException("Server overloaded (HTTP $code)")
 
+    /**
+     * A 401, 403 or 410: the host's signed link is gone. Retrying the same URL can
+     * never work, so this is caught separately and answered with a fresh link from
+     * the provider instead of spending the attempt budget.
+     */
+    internal class LinkExpiredException(val code: Int) : IOException("HTTP $code")
+
+    /** One place that turns a status code into the right exception. */
+    private fun httpFailure(code: Int): IOException = when {
+        isServerOverload(code) -> ServerOverloadException(code)
+        code == 401 || code == 403 || code == 410 -> LinkExpiredException(code)
+        else -> IOException("HTTP $code")
+    }
+
     private fun checkAlive(job: Job?) {
         if (job != null && !job.isActive) throw CancellationException("download stopped")
     }
@@ -666,7 +759,7 @@ class DownloadService : Service() {
      * The pump starts it again when the delay is up, and a network callback starts
      * it the moment the link is back, so a dropout of any length costs nothing.
      */
-    private fun parkForRetry(id: String, reason: String) {
+    private fun parkForRetry(id: String, reason: String, countStall: Boolean = false) {
         val retryAt = System.currentTimeMillis() + NETWORK_RECHECK_MS
         DownloadStore.update(this, id) {
             it.copy(
@@ -675,6 +768,7 @@ class DownloadService : Service() {
                 failureKind = null,
                 error = null,
                 bytesPerSecond = 0L,
+                stalledParks = if (countStall) it.stalledParks + 1 else it.stalledParks,
             )
         }
         DownloadStore.flush(this)
@@ -689,6 +783,89 @@ class DownloadService : Service() {
         val network = manager.activeNetwork ?: return false
         val caps = manager.getNetworkCapabilities(network) ?: return false
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    /**
+     * Mints a fresh link for a record from its own provider, the same call the player
+     * makes when playback starts. A stored link is a snapshot: hosts sign them, the
+     * signature ages out, and a season queued at once keeps links signed hours before
+     * their episode's turn. That is what used to end as "add it again".
+     *
+     * Returns true when the record now holds a usable link. Progress is kept unless the
+     * container changed, because a half-written file of the other kind cannot be
+     * continued.
+     */
+    private suspend fun refreshLink(id: String): Boolean {
+        val record = DownloadStore.find(this, id) ?: return false
+        val data = record.data?.takeIf { it.isNotBlank() } ?: return false
+        val api = Engine.provider(record.apiName) ?: run {
+            Log.d(TAG, "refreshLink(): provider ${record.apiName} is not loaded for id=$id")
+            return false
+        }
+        // Providers resolve their extractors on several threads at once, so the
+        // callbacks append to synchronized lists and the result is snapshotted.
+        val links = Collections.synchronizedList(mutableListOf<ExtractorLink>())
+        val subs = Collections.synchronizedList(mutableListOf<SubtitleFile>())
+        val result = Engine.guarded(
+            minOf(api.loadLinksTimeoutMs ?: REFRESH_TIMEOUT_MS, REFRESH_TIMEOUT_MS),
+        ) {
+            api.loadLinks(
+                data,
+                false,
+                { sub -> runCatching { subs.add(sub) } },
+                { link -> runCatching { links.add(link) } },
+            )
+        }
+        if (result.isFailure) {
+            logWarning(TAG, "refreshLink(): ${record.apiName} failed for id=$id: ${result.exceptionOrNull()?.message}")
+            return false
+        }
+        val usable = synchronized(links) { links.toList() }
+            .filter { it.type == ExtractorLinkType.VIDEO || it.type == ExtractorLinkType.M3U8 }
+        if (usable.isEmpty()) {
+            logWarning(TAG, "refreshLink(): no usable link from ${record.apiName} for id=$id")
+            return false
+        }
+        // The same server when the provider still offers it, otherwise the best of the
+        // same container so a half-written file stays continuable.
+        val picked = usable.firstOrNull { it.name == record.linkName }
+            ?: usable.filter { (it.type == ExtractorLinkType.M3U8) == record.isHls }.maxByOrNull { it.quality }
+            ?: usable.maxByOrNull { it.quality }
+            ?: return false
+        val hls = picked.type == ExtractorLinkType.M3U8
+        val containerChanged = hls != record.isHls
+        if (containerChanged) {
+            record.fileUri?.let { DownloadLocations.delete(this, it) }
+        }
+        val freshSub = synchronized(subs) { subs.toList() }.let { list ->
+            list.firstOrNull { it.lang.equals(record.subLang, ignoreCase = true) } ?: list.firstOrNull()
+        }
+        DownloadStore.update(this, id) { d ->
+            d.copy(
+                linkUrl = picked.url,
+                linkName = picked.name,
+                quality = picked.quality,
+                headers = picked.getAllHeaders(),
+                streamType = if (hls) "hls" else "direct",
+                linkRefreshedAt = System.currentTimeMillis(),
+                fileUri = if (containerChanged) null else d.fileUri,
+                receivedBytes = if (containerChanged) 0L else d.receivedBytes,
+                totalBytes = if (containerChanged) 0L else d.totalBytes,
+                hlsSegment = if (containerChanged) 0 else d.hlsSegment,
+                hlsSegmentOffset = if (containerChanged) 0L else d.hlsSegmentOffset,
+                hlsInitWritten = if (containerChanged) false else d.hlsInitWritten,
+                directPieces = if (containerChanged) 0 else d.directPieces,
+                directPieceOffset = if (containerChanged) 0L else d.directPieceOffset,
+                subUrl = freshSub?.url ?: d.subUrl,
+                subLang = freshSub?.lang ?: d.subLang,
+                subtitleUri = if (freshSub != null) null else d.subtitleUri,
+                stalledParks = 0,
+                error = null,
+            )
+        }
+        DownloadStore.flush(this)
+        Log.d(TAG, "refreshLink(): id=$id now uses server '${picked.name}', containerChanged=$containerChanged")
+        return true
     }
 
     /**
@@ -776,7 +953,7 @@ class DownloadService : Service() {
         client.newCall(request).execute().use { response ->
             if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
             val decision = resumeDecision(startOffset, response.code)
-            if (decision == ResumeAction.ERROR) throw IOException("HTTP ${response.code}")
+            if (decision == ResumeAction.ERROR) throw httpFailure(response.code)
 
             if (decision == ResumeAction.RESTART_FROM_ZERO) {
                 logWarning("DownloadService", "Server ignored Range, restarting from 0")
@@ -1517,8 +1694,7 @@ class DownloadService : Service() {
             }
         }
         client.newCall(requestFor(segment.url, client, record.headers)).execute().use { response ->
-            if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
-            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+            if (!response.isSuccessful) throw httpFailure(response.code)
             val body = response.body ?: throw IOException("Empty body")
             body.byteStream().use { raw ->
                 val input = if (cipher == null) raw else CipherInputStream(raw, cipher)
@@ -1612,8 +1788,7 @@ class DownloadService : Service() {
 
     private fun fetchText(url: String, record: DownloadStore.Download): String =
         clientFor(record).newCall(requestFor(url, clientFor(record), record.headers)).execute().use { response ->
-            if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
-            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+            if (!response.isSuccessful) throw httpFailure(response.code)
             response.body?.string() ?: throw IOException("Empty body")
         }
 
@@ -1622,8 +1797,7 @@ class DownloadService : Service() {
 
     private fun fetchBytesWith(client: OkHttpClient, url: String, record: DownloadStore.Download): ByteArray =
         client.newCall(requestFor(url, client, record.headers)).execute().use { response ->
-            if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
-            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+            if (!response.isSuccessful) throw httpFailure(response.code)
             response.body?.bytes() ?: throw IOException("Empty body")
         }
 

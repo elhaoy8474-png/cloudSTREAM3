@@ -196,6 +196,11 @@ class MainActivity : AppCompatActivity() {
         // The player and reader hide the system bars in their own windows;
         // this window keeps its own state, so re-apply it on every return.
         applyStatusBarVisibility(AppPrefs.hideStatusBar(this))
+        // Coming back to the app is the same signal as a cold start: a service the
+        // system killed in the background has to be asked to pick the queue up again.
+        if (hasUnfinishedDownloads(DownloadStore.current(this))) {
+            DownloadService.ensure(this)
+        }
     }
 
     private fun applyStatusBarVisibility(hidden: Boolean) {

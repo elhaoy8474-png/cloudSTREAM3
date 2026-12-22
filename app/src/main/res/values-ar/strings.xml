@@ -405,6 +405,8 @@
     <string name="download_fraction">%1$d%%</string>
     <string name="download_received">تم استلام %1$s</string>
     <string name="download_link_expired">انتهت صلاحية الرابط، أضفه من جديد</string>
+    <string name="download_link_expired_retry">انتهت صلاحية الرابط، اضغط ↻ للتجديد</string>
+    <string name="download_error_stalled">التنزيل مش بيتقدم، جرّب تاني</string>
     <string name="downloads_empty_title">لا توجد تنزيلات بعد</string>
     <string name="downloads_empty_hint">نزّل الحلقات والأفلام لمشاهدتها دون اتصال.</string>
     <string name="downloads_delete_all">حذف كل التنزيلات</string>

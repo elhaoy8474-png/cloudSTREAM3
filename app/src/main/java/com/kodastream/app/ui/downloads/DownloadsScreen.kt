@@ -1115,7 +1115,13 @@ private fun itemStatusLine(download: Download): String {
             }
         }
         else -> if (isExpiredLinkError(download.error)) {
-            stringResource(R.string.download_link_expired)
+            // With the provider data on the record, the retry arrow mints a fresh link
+            // by itself; only a record that cannot be re-resolved still needs adding again.
+            if (download.data.isNullOrBlank()) {
+                stringResource(R.string.download_link_expired)
+            } else {
+                stringResource(R.string.download_link_expired_retry)
+            }
         } else {
             resolveDownloadErrorLabel(download.error, stringResource(R.string.download_failed))
         }
