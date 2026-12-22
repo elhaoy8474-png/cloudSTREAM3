@@ -140,10 +140,12 @@ object DownloadStore {
          */
         val linkRefreshedAt: Long = 0L,
         /**
-         * Consecutive 20-second waits with no byte written. Reset the moment progress
-         * moves, so a download that keeps failing on a live network cannot wait forever.
+         * Epoch milliseconds when this download last wrote a byte or committed a
+         * segment. Zero means "not recorded yet". The engine fails a download that
+         * has not moved for ten minutes while a network is up, so a host that hangs
+         * cannot leave it waiting forever behind a 0 percent bar.
          */
-        val stalledParks: Int = 0,
+        val lastProgressAt: Long = 0L,
         val createdAt: Long = 0,
     ) {
         val isHls: Boolean get() = streamType == "hls"

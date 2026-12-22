@@ -19,6 +19,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.PowerManager
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import com.kodastream.app.R
 import com.kodastream.app.data.AppPrefs
@@ -113,10 +114,12 @@ class DownloadService : Service() {
         private const val LINK_MAX_AGE_MS = 30L * 60L * 1_000L
 
         /**
-         * Thirty 20-second waits is ten minutes without a single byte while the
-         * network is up. That is not a dropout, and waiting hides it forever.
+         * Ten minutes without a single byte while a network is up is not a dropout.
+         * A host that hangs must end as an error he can press, not as a 0 percent
+         * bar that never moves. Measured on a wall clock, so a drip that advances a
+         * byte occasionally still counts as progress.
          */
-        private const val MAX_STALLED_PARKS = 30
+        private const val NO_PROGRESS_DEADLINE_MS = 10L * 60L * 1_000L
 
         const val ACTION_START = "com.kodastream.app.downloads.START"
         const val ACTION_PAUSE = "com.kodastream.app.downloads.PAUSE"
@@ -149,6 +152,14 @@ class DownloadService : Service() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallbackRegistered = false
     private var wakeLock: PowerManager.WakeLock? = null
+
+    /**
+     * Android 15 and later end a dataSync service after six hours in a day and kill
+     * the app if it does not stop itself. Once that has happened the service must not
+     * start work again from inside the same process; the next foreground start does.
+     */
+    @Volatile
+    private var fgsTimedOut = false
 
     // Pumps run here, never on the caller's thread: the network callback and the
     // preference listener both fire on the main thread, and a pump reads
@@ -312,6 +323,8 @@ class DownloadService : Service() {
             ACTION_RESUME -> {
                 id?.let {
                     DownloadStore.updateState(this, it, DownloadStore.STATE_QUEUED)
+                    // He asked for it now, so it gets a fresh ten-minute window.
+                    touchProgress(it)
                 }
                 requestPump()
             }
@@ -332,6 +345,7 @@ class DownloadService : Service() {
             ACTION_RETRY -> {
                 id?.let {
                     DownloadStore.updateState(this, it, DownloadStore.STATE_QUEUED)
+                    touchProgress(it)
                 }
                 requestPump()
             }
@@ -392,6 +406,38 @@ class DownloadService : Service() {
         super.onDestroy()
     }
 
+    /**
+     * Android 15+ calls this when the app has used its six hours of dataSync in a day.
+     * The service has a few seconds to stop itself or the system kills the process, so
+     * the queue is parked cleanly and the work is left to the next foreground start.
+     */
+    @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
+    override fun onTimeout(startId: Int) {
+        onDataSyncWindowEnded()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        onDataSyncWindowEnded()
+    }
+
+    private fun onDataSyncWindowEnded() {
+        Log.w(TAG, "onTimeout(): the dataSync window is used up, parking the queue")
+        fgsTimedOut = true
+        synchronized(active) {
+            active.values.toList().forEach { it.cancel() }
+            active.clear()
+        }
+        DownloadStore.current(this)
+            .filter { it.state == DownloadStore.STATE_DOWNLOADING }
+            .forEach { DownloadStore.updateState(this, it.id, DownloadStore.STATE_QUEUED) }
+        DownloadStore.flush(this)
+        DownloadResume.sync(this, hasUnfinishedDownloads(DownloadStore.current(this)))
+        releaseWakeLock()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun promote() {
@@ -412,6 +458,10 @@ class DownloadService : Service() {
 
     /** Starts queued work up to the concurrency limit, then stops when idle. */
     private fun pump() {
+        if (fgsTimedOut) {
+            Log.d(TAG, "pump(): the system ended this service's dataSync window, not restarting")
+            return
+        }
         synchronized(active) {
             val now = System.currentTimeMillis()
             // A restart, a killed service or a link that came back leaves records that
@@ -556,6 +606,11 @@ class DownloadService : Service() {
         var lastReceivedBytes = record.receivedBytes
         var lastHlsSegment = record.hlsSegment
 
+        // The no-progress deadline is measured from here for a download that has never
+        // written a byte, and from its last advance for one that has.
+        if (record.lastProgressAt == 0L) {
+            DownloadStore.update(this, id) { it.copy(lastProgressAt = System.currentTimeMillis()) }
+        }
         // A season queued at once keeps links that were signed when it was added, and
         // by the time a late episode starts the signature can be hours old. Mint a
         // fresh one now, the way the player does; the stored link stays as the fallback.
@@ -603,10 +658,28 @@ class DownloadService : Service() {
                 // carry on from the saved segment or byte offset instead of telling him
                 // to add the episode again.
                 Log.w(TAG, "runDownload(): link expired for id=$id (HTTP ${e.code})")
-                if (refreshes < MAX_LINK_REFRESHES && refreshLink(id)) {
+                val refreshed = if (refreshes < MAX_LINK_REFRESHES) {
+                    refreshLink(id)
+                } else {
+                    LinkRefresh.FAILED
+                }
+                if (refreshed == LinkRefresh.REFRESHED) {
                     refreshes++
                     Log.d(TAG, "runDownload(): refreshed the link for id=$id, continuing")
                     continue
+                }
+                if (refreshed == LinkRefresh.PLAN_CHANGED) {
+                    // The new link serves a different container, and there are hours on
+                    // disk. Splicing is wrong and silently starting over is worse.
+                    DownloadStore.updateState(
+                        this,
+                        id,
+                        DownloadStore.STATE_FAILED,
+                        getString(R.string.download_error_plan_changed),
+                        DownloadStore.FAILURE_OTHER,
+                    )
+                    updateNotification()
+                    return
                 }
                 DownloadStore.updateState(
                     this,
@@ -673,13 +746,21 @@ class DownloadService : Service() {
                 // Without this a dropout longer than the budget ended the download for
                 // good, and nothing in the app brought it back by itself.
                 if (!hasInternet() || isNetworkError(t)) {
-                    val parks = DownloadStore.find(this, id)?.stalledParks ?: 0
-                    // Ten minutes of connection-level failures while the network is up
-                    // is not a dropout. Try one fresh link, then stop hiding it behind a
-                    // 0 percent bar: an error he can act on is better than a silent wait.
-                    if (parks >= MAX_STALLED_PARKS && hasInternet()) {
-                        Log.w(TAG, "runDownload(): $parks parks with no progress for id=$id")
-                        if (refreshLink(id)) {
+                    val lastProgress = DownloadStore.find(this, id)?.lastProgressAt ?: 0L
+                    val stalledFor = if (lastProgress > 0L) {
+                        System.currentTimeMillis() - lastProgress
+                    } else {
+                        0L
+                    }
+                    // Ten minutes with no byte written while a network is up is not a
+                    // dropout. Try one fresh link, then stop hiding it behind a 0 percent
+                    // bar: an error he can act on beats a silent wait.
+                    if (hasInternet() && stalledFor > NO_PROGRESS_DEADLINE_MS) {
+                        Log.w(TAG, "runDownload(): no progress for ${stalledFor / 1_000}s on id=$id")
+                        if (refreshLink(id) == LinkRefresh.REFRESHED) {
+                            DownloadStore.update(this, id) {
+                                it.copy(lastProgressAt = System.currentTimeMillis())
+                            }
                             continue
                         }
                         DownloadStore.updateState(
@@ -693,7 +774,7 @@ class DownloadService : Service() {
                         return
                     }
                     Log.d(TAG, "runDownload(): no usable network for id=$id, parking until it returns")
-                    parkForRetry(id, "network", countStall = true)
+                    parkForRetry(id, "network")
                     return
                 }
                 // A drop that advanced the file is not a failed attempt: keep
@@ -705,9 +786,7 @@ class DownloadService : Service() {
                     attempt = 0
                     lastReceivedBytes = currentBytes
                     lastHlsSegment = currentSegment
-                    if ((current?.stalledParks ?: 0) > 0) {
-                        DownloadStore.update(this, id) { it.copy(stalledParks = 0) }
-                    }
+                    touchProgress(id)
                 }
                 attempt++
                 if (attempt >= 5) {
@@ -759,8 +838,14 @@ class DownloadService : Service() {
      * The pump starts it again when the delay is up, and a network callback starts
      * it the moment the link is back, so a dropout of any length costs nothing.
      */
-    private fun parkForRetry(id: String, reason: String, countStall: Boolean = false) {
-        val retryAt = System.currentTimeMillis() + NETWORK_RECHECK_MS
+    private fun parkForRetry(id: String, reason: String) {
+        // A host that has been failing for everything else gets a longer rest, so
+        // eleven episodes cannot each probe the same dead server every twenty seconds.
+        val record = DownloadStore.find(this, id)
+        val host = record?.linkUrl?.let { HostBreaker.hostOf(it) } ?: ""
+        if (reason != "wifi") HostBreaker.fail(host)
+        val wait = maxOf(NETWORK_RECHECK_MS, HostBreaker.remaining(host))
+        val retryAt = System.currentTimeMillis() + wait
         DownloadStore.update(this, id) {
             it.copy(
                 state = DownloadStore.STATE_QUEUED,
@@ -768,13 +853,19 @@ class DownloadService : Service() {
                 failureKind = null,
                 error = null,
                 bytesPerSecond = 0L,
-                stalledParks = if (countStall) it.stalledParks + 1 else it.stalledParks,
             )
         }
         DownloadStore.flush(this)
-        Log.d(TAG, "parkForRetry(): id=$id reason=$reason, next try in ${NETWORK_RECHECK_MS / 1_000}s")
+        Log.d(TAG, "parkForRetry(): id=$id reason=$reason host=$host, next try in ${wait / 1_000}s")
         updateNotification()
-        pumpHandler?.postDelayed({ requestPump() }, NETWORK_RECHECK_MS)
+        pumpHandler?.postDelayed({ requestPump() }, wait)
+    }
+
+    /** Marks a download that is making progress, which is what the deadline watches. */
+    private fun touchProgress(id: String) {
+        DownloadStore.update(this, id) { it.copy(lastProgressAt = System.currentTimeMillis()) }
+        val host = DownloadStore.find(this, id)?.linkUrl?.let { HostBreaker.hostOf(it) } ?: ""
+        HostBreaker.succeed(host)
     }
 
     /** True when the active network claims internet access at all. */
@@ -795,12 +886,12 @@ class DownloadService : Service() {
      * container changed, because a half-written file of the other kind cannot be
      * continued.
      */
-    private suspend fun refreshLink(id: String): Boolean {
-        val record = DownloadStore.find(this, id) ?: return false
-        val data = record.data?.takeIf { it.isNotBlank() } ?: return false
+    private suspend fun refreshLink(id: String): LinkRefresh {
+        val record = DownloadStore.find(this, id) ?: return LinkRefresh.FAILED
+        val data = record.data?.takeIf { it.isNotBlank() } ?: return LinkRefresh.FAILED
         val api = Engine.provider(record.apiName) ?: run {
             Log.d(TAG, "refreshLink(): provider ${record.apiName} is not loaded for id=$id")
-            return false
+            return LinkRefresh.FAILED
         }
         // Providers resolve their extractors on several threads at once, so the
         // callbacks append to synchronized lists and the result is snapshotted.
@@ -818,22 +909,27 @@ class DownloadService : Service() {
         }
         if (result.isFailure) {
             logWarning(TAG, "refreshLink(): ${record.apiName} failed for id=$id: ${result.exceptionOrNull()?.message}")
-            return false
+            return LinkRefresh.FAILED
         }
         val usable = synchronized(links) { links.toList() }
             .filter { it.type == ExtractorLinkType.VIDEO || it.type == ExtractorLinkType.M3U8 }
         if (usable.isEmpty()) {
             logWarning(TAG, "refreshLink(): no usable link from ${record.apiName} for id=$id")
-            return false
+            return LinkRefresh.FAILED
         }
         // The same server when the provider still offers it, otherwise the best of the
         // same container so a half-written file stays continuable.
         val picked = usable.firstOrNull { it.name == record.linkName }
             ?: usable.filter { (it.type == ExtractorLinkType.M3U8) == record.isHls }.maxByOrNull { it.quality }
             ?: usable.maxByOrNull { it.quality }
-            ?: return false
+            ?: return LinkRefresh.FAILED
         val hls = picked.type == ExtractorLinkType.M3U8
         val containerChanged = hls != record.isHls
+        // A fresh link that serves a different container is a different plan, not a
+        // resume. With nothing written it is a clean start; with hours on disk it must
+        // not be spliced, and it must not silently start over either. It fails with the
+        // reason, and the retry he presses builds a new generation from zero.
+        val planChanged = containerChanged && (record.receivedBytes > 0L || record.hlsSegment > 0)
         if (containerChanged) {
             record.fileUri?.let { DownloadLocations.delete(this, it) }
         }
@@ -859,14 +955,16 @@ class DownloadService : Service() {
                 subUrl = freshSub?.url ?: d.subUrl,
                 subLang = freshSub?.lang ?: d.subLang,
                 subtitleUri = if (freshSub != null) null else d.subtitleUri,
-                stalledParks = 0,
+                lastProgressAt = System.currentTimeMillis(),
                 error = null,
             )
         }
         DownloadStore.flush(this)
-        Log.d(TAG, "refreshLink(): id=$id now uses server '${picked.name}', containerChanged=$containerChanged")
-        return true
+        Log.d(TAG, "refreshLink(): id=$id now uses server '${picked.name}', containerChanged=$containerChanged, planChanged=$planChanged")
+        return if (planChanged) LinkRefresh.PLAN_CHANGED else LinkRefresh.REFRESHED
     }
+
+    private enum class LinkRefresh { REFRESHED, FAILED, PLAN_CHANGED }
 
     /**
      * A foreground service does not keep the CPU awake on its own: with the screen
@@ -964,6 +1062,10 @@ class DownloadService : Service() {
                 DownloadStore.update(this, id) { d -> d.copy(restartedFromZero = true) }
             }
 
+            val directType = response.body?.contentType()?.toString()?.lowercase().orEmpty()
+            if (directType.startsWith("text/html") || directType.startsWith("application/json")) {
+                throw IOException("Not media: $directType")
+            }
             val contentLength = response.body?.contentLength() ?: -1L
             val partial = response.code == 206
             val total = when {
@@ -1640,6 +1742,7 @@ class DownloadService : Service() {
         val keyBytes = synchronized(keyCache) {
             keyCache.getOrPut(keyUrl) { fetchBytesWith(client, keyUrl, record) }
         }
+        if (keyBytes.size != 16) throw IOException("Bad AES key length ${keyBytes.size}")
         val cipher = Cipher.getInstance("AES/CBC/NoPadding")
         cipher.init(
             Cipher.DECRYPT_MODE,
@@ -1685,6 +1788,9 @@ class DownloadService : Service() {
             val keyBytes = synchronized(keyCache) {
                 keyCache.getOrPut(keyUrl) { fetchBytesWith(client, keyUrl, record) }
             }
+            // AES-128 is exactly 16 bytes. Anything else is a challenge page or a
+            // rotated key, and decrypting with it would write garbage into the file.
+            if (keyBytes.size != 16) throw IOException("Bad AES key length ${keyBytes.size}")
             Cipher.getInstance("AES/CBC/NoPadding").apply {
                 init(
                     Cipher.DECRYPT_MODE,
@@ -1693,9 +1799,20 @@ class DownloadService : Service() {
                 )
             }
         }
+        var declaredLength = -1L
         client.newCall(requestFor(segment.url, client, record.headers)).execute().use { response ->
             if (!response.isSuccessful) throw httpFailure(response.code)
             val body = response.body ?: throw IOException("Empty body")
+            declaredLength = body.contentLength()
+            // A host that answers a segment request with its own error page is not
+            // serving media: appending it would leave a hole that still looks whole.
+            val mediaType = body.contentType()?.toString()?.lowercase().orEmpty()
+            if (mediaType.startsWith("text/html") ||
+                mediaType.startsWith("application/json") ||
+                mediaType.startsWith("text/plain")
+            ) {
+                throw IOException("Not media: $mediaType")
+            }
             body.byteStream().use { raw ->
                 val input = if (cipher == null) raw else CipherInputStream(raw, cipher)
                 file.outputStream().use { out ->
@@ -1712,6 +1829,9 @@ class DownloadService : Service() {
         // An empty or truncated body is not a segment: appending it would leave
         // a hole in the file that still looks like a complete download.
         if (file.length() == 0L) throw IOException("Empty segment $index")
+        if (declaredLength >= 0 && file.length() != declaredLength) {
+            throw IOException("Short segment $index: ${file.length()}/$declaredLength")
+        }
     }
 
     /** Saves the provider's subtitle beside the video, same folder, same name. */
@@ -1966,6 +2086,52 @@ internal fun resumeDecision(startOffset: Long, responseCode: Int): ResumeAction 
 /** True when a failed attempt left more on disk than the previous failure did. */
 internal fun downloadAdvanced(lastBytes: Long, lastSegment: Int, bytes: Long, segment: Int): Boolean =
     bytes > lastBytes || segment > lastSegment
+
+/**
+ * A small in-memory breaker per host, so a server that is failing for everyone does
+ * not get probed by every episode in the queue. After five consecutive failures the host rests for a minute; one success closes it again.
+ * It is deliberately not persisted: a restart should try again.
+ */
+internal object HostBreaker {
+    /** Consecutive failures that open a host's breaker, and how long it stays open. */
+    private const val THRESHOLD = 5
+    private const val OPEN_MS = 60_000L
+
+    private val failures = HashMap<String, Int>()
+    private val openUntil = HashMap<String, Long>()
+
+    /** The host of a URL, without the www prefix, or "" when it cannot be parsed. */
+    fun hostOf(url: String): String = try {
+        URI(url).host?.lowercase()?.removePrefix("www.").orEmpty()
+    } catch (_: Throwable) {
+        ""
+    }
+
+    @Synchronized
+    fun remaining(host: String): Long {
+        if (host.isEmpty()) return 0L
+        return ((openUntil[host] ?: 0L) - System.currentTimeMillis()).coerceAtLeast(0L)
+    }
+
+    @Synchronized
+    fun fail(host: String) {
+        if (host.isEmpty()) return
+        val count = (failures[host] ?: 0) + 1
+        if (count >= THRESHOLD) {
+            openUntil[host] = System.currentTimeMillis() + OPEN_MS
+            failures.remove(host)
+        } else {
+            failures[host] = count
+        }
+    }
+
+    @Synchronized
+    fun succeed(host: String) {
+        if (host.isEmpty()) return
+        failures.remove(host)
+        openUntil.remove(host)
+    }
+}
 
 /**
  * True for the failures a lost, flapping or suspended link produces. These are
