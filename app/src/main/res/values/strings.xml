@@ -1234,6 +1234,13 @@
     <string name="downloads_active_empty_hint">Open a title and pick Download to start one.</string>
     <string name="downloads_completed_empty_title">Nothing finished yet</string>
     <string name="downloads_completed_empty_hint">Finished files land here, ready to play offline.</string>
+    <string name="downloads_queue_title">Download queue</string>
+    <string name="downloads_queue_running">%1$d of %2$d running</string>
+    <string name="downloads_retry_failed">Retry failed</string>
+    <string name="downloads_show_all_episodes">Show all %1$d episodes</string>
+    <string name="downloads_show_less">Show less</string>
+    <string name="downloads_episode_actions">Episode actions</string>
+    <string name="downloads_open_source">Open source</string>
     <string name="settings_security_title">Security</string>
     <string name="settings_allow_invalid_ssl">Allow invalid SSL</string>
     <string name="settings_allow_invalid_ssl_summary">Allow the player to accept invalid SSL certificates. Only enable if a source fails with SSL errors. Reduces security.</string>

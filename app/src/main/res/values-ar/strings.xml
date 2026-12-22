@@ -1126,6 +1126,13 @@
     <string name="downloads_active_empty_hint">افتح عنوانًا واختر «تنزيل» لبدء تنزيل.</string>
     <string name="downloads_completed_empty_title">لا يوجد مكتمل بعد</string>
     <string name="downloads_completed_empty_hint">الملفات المكتملة تظهر هنا، جاهزة للمشاهدة دون اتصال.</string>
+    <string name="downloads_queue_title">قائمة التنزيلات</string>
+    <string name="downloads_queue_running">%1$d من %2$d قيد التنفيذ</string>
+    <string name="downloads_retry_failed">إعادة محاولة الفاشلة</string>
+    <string name="downloads_show_all_episodes">عرض كل الحلقات · %1$d</string>
+    <string name="downloads_show_less">عرض أقل</string>
+    <string name="downloads_episode_actions">خيارات الحلقة</string>
+    <string name="downloads_open_source">فتح المصدر</string>
     <string name="settings_security_title">الأمان</string>
     <string name="settings_allow_invalid_ssl">السماح بشهادات SSL غير الصالحة</string>
     <string name="settings_allow_invalid_ssl_summary">السماح للمشغل بقبول شهادات SSL غير الصالحة. فعّل هذا الخيار فقط إذا فشل المصدر بسبب أخطاء SSL. يقلل مستوى الأمان.</string>
