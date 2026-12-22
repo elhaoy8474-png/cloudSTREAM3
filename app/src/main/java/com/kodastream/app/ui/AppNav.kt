@@ -382,7 +382,16 @@ fun AppRoot(themeViewModel: ThemeViewModel) {
     val navController = if (mangaActive) mangaNavController else watchNavController
     val backStackEntry by navController.currentBackStackEntryAsState()
     val route = backStackEntry?.destination?.route
-    val showBar = destinations.any { it.route == route }
+    // The downloads screen is a section of the library, not a tab of its own, but it
+    // used to be the one screen where the navigation disappeared. It keeps the shell's
+    // bar (highlighting the section it belongs to) so moving between sections never
+    // means backing out first.
+    val barRoute = when (route) {
+        Routes.DOWNLOADS -> Routes.LIBRARY
+        MangaRoutes.DOWNLOADS -> MangaRoutes.LIBRARY
+        else -> route
+    }
+    val showBar = destinations.any { it.route == barRoute }
 
     val sources: SourceViewModel = viewModel()
     // Activity-scoped: paged Home sections survive rotation and Back to Home.
@@ -501,7 +510,7 @@ fun AppRoot(themeViewModel: ThemeViewModel) {
         if (sideMode) {
             FloatingSideBar(
                 destinations = destinations,
-                selectedRoute = route,
+                selectedRoute = barRoute,
                 onSelect = { navController.navigateTopLevel(it) },
                 showModeSwitch = mangaSection,
                 inMangaMode = mangaActive,
@@ -550,7 +559,7 @@ fun AppRoot(themeViewModel: ThemeViewModel) {
                     if (navBarStyle == AppPrefs.NAV_BAR_NUVIO) {
                         NuvioNavBar(
                             destinations = destinations,
-                            selectedRoute = route,
+                            selectedRoute = barRoute,
                             onSelect = { navController.navigateTopLevel(it) },
                             scrollState = navBarScrollState,
                             iconSize = AppPrefs.navBarIconSize(context).dp,
@@ -560,7 +569,7 @@ fun AppRoot(themeViewModel: ThemeViewModel) {
                     } else {
                         FloatingNavPill(
                             destinations = destinations,
-                            selectedRoute = route,
+                            selectedRoute = barRoute,
                             onSelect = { navController.navigateTopLevel(it) },
                         )
                     }
