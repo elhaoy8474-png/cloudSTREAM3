@@ -407,6 +407,7 @@
     <string name="download_link_expired">انتهت صلاحية الرابط، أضفه من جديد</string>
     <string name="download_link_expired_retry">انتهت صلاحية الرابط، اضغط ↻ للتجديد</string>
     <string name="download_error_stalled">التنزيل مش بيتقدم، جرّب تاني</string>
+    <string name="download_error_no_audio">المصدر ده مفيهوش نسخة فيها صوت. اختار مصدر تاني.</string>
     <string name="download_error_plan_changed">المصدر اتغير في النص، اضغط ↻ لتبدأه من الأول</string>
     <string name="downloads_empty_title">لا توجد تنزيلات بعد</string>
     <string name="downloads_empty_hint">نزّل الحلقات والأفلام لمشاهدتها دون اتصال.</string>

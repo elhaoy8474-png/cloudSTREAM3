@@ -128,6 +128,11 @@ object DownloadStore {
          */
         val failureKind: String? = null,
         /**
+         * Link URLs already tried for this record. A provider can offer several
+         * mirrors; a refresh walks them instead of handing back the same dead one.
+         */
+        val triedLinkUrls: List<String> = emptyList(),
+        /**
          * Epoch milliseconds before which a parked item must not be started again.
          * 0 means "ready now". A download that lost its network is parked rather
          * than failed, so the queue owns bringing it back.

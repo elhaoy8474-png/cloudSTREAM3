@@ -690,6 +690,17 @@ class DownloadService : Service() {
                 )
                 updateNotification()
                 return
+            } catch (e: NoAudioVariantException) {
+                Log.w(TAG, "runDownload(): no variant with audio for id=$id", e)
+                DownloadStore.updateState(
+                    this,
+                    id,
+                    DownloadStore.STATE_FAILED,
+                    getString(R.string.download_error_no_audio),
+                    DownloadStore.FAILURE_OTHER,
+                )
+                updateNotification()
+                return
             } catch (e: NotEnoughSpaceException) {
                 Log.e(TAG, "runDownload(): not enough space for id=$id", e)
                 DownloadStore.updateState(
@@ -822,6 +833,12 @@ class DownloadService : Service() {
      */
     internal class LinkExpiredException(val code: Int) : IOException("HTTP $code")
 
+    /**
+     * Every HLS variant on offer is video-only. Saving that would look finished and
+     * play silent, so it stops here with a reason instead.
+     */
+    internal class NoAudioVariantException : IOException("No HLS variant with audio")
+
     /** One place that turns a status code into the right exception. */
     private fun httpFailure(code: Int): IOException = when {
         isServerOverload(code) -> ServerOverloadException(code)
@@ -917,11 +934,19 @@ class DownloadService : Service() {
             logWarning(TAG, "refreshLink(): no usable link from ${record.apiName} for id=$id")
             return LinkRefresh.FAILED
         }
+        // A provider can return several mirrors for the same episode. The official
+        // CloudStream walks that list and moves to the next one when a link fails;
+        // before this, a refresh that kept handing back the same dead mirror could
+        // not get through even when a working one was on offer. Links already tried
+        // for this record are skipped, and the list is reset once all have been used.
+        val tried = (record.triedLinkUrls + record.linkUrl).distinct()
+        val untried = usable.filterNot { it.url in tried }
+        val pool = untried.ifEmpty { usable }
         // The same server when the provider still offers it, otherwise the best of the
         // same container so a half-written file stays continuable.
-        val picked = usable.firstOrNull { it.name == record.linkName }
-            ?: usable.filter { (it.type == ExtractorLinkType.M3U8) == record.isHls }.maxByOrNull { it.quality }
-            ?: usable.maxByOrNull { it.quality }
+        val picked = pool.firstOrNull { it.name == record.linkName }
+            ?: pool.filter { (it.type == ExtractorLinkType.M3U8) == record.isHls }.maxByOrNull { it.quality }
+            ?: pool.maxByOrNull { it.quality }
             ?: return LinkRefresh.FAILED
         val hls = picked.type == ExtractorLinkType.M3U8
         val containerChanged = hls != record.isHls
@@ -944,6 +969,7 @@ class DownloadService : Service() {
                 headers = picked.getAllHeaders(),
                 streamType = if (hls) "hls" else "direct",
                 linkRefreshedAt = System.currentTimeMillis(),
+                triedLinkUrls = if (untried.isEmpty()) listOf(picked.url) else (tried + picked.url),
                 fileUri = if (containerChanged) null else d.fileUri,
                 receivedBytes = if (containerChanged) 0L else d.receivedBytes,
                 totalBytes = if (containerChanged) 0L else d.totalBytes,
@@ -1146,7 +1172,7 @@ class DownloadService : Service() {
         var variantBits = 0L
         if (text.contains("#EXT-X-STREAM-INF")) {
             val variantUrl = selectDownloadVariant(text, playlistUrl)
-                ?: throw IOException("No variant in the master playlist")
+                ?: throw NoAudioVariantException()
             variantBits = variantBandwidth(text, playlistUrl, variantUrl)
             mediaPlaylistUrl = variantUrl
             text = fetchText(variantUrl, record)
@@ -2415,8 +2441,9 @@ internal fun extractMapUri(playlistText: String): String? {
  * Pure helper for selecting the best HLS variant to download.
  * Filters for standalone-playable variants (declares or muxes audio, non-trickplay),
  * selecting the highest resolution tie-broken by averageBitrate (then peakBitrate).
- * If no standalone variant is found, falls back to the highest bandwidth variant and logs a warning.
- * Returns null if the playlist is not a master playlist.
+ * Returns null when the playlist is not a master playlist, and also when no
+ * variant carries audio: the official CloudStream refuses that case rather than
+ * saving a silent file, and a silent episode is worse than an error he can see.
  */
 internal fun selectDownloadVariant(playlistText: String, baseUrl: String): String? {
     val parsed = try {
@@ -2427,7 +2454,10 @@ internal fun selectDownloadVariant(playlistText: String, baseUrl: String): Strin
 
     if (parsed != null && parsed.variants.isNotEmpty()) {
         val standalone = parsed.variants.filter { it.isPlayableStandalone(parsed) }
-        val chosen = if (standalone.isNotEmpty()) {
+        val chosen = if (standalone.isEmpty()) {
+            logWarning("DownloadService", "No standalone-playable HLS variant (none carries audio); refusing the download")
+            null
+        } else {
             standalone.maxWithOrNull(
                 compareBy<HlsPlaylistParser.Variant>(
                     { v ->
@@ -2441,9 +2471,6 @@ internal fun selectDownloadVariant(playlistText: String, baseUrl: String): Strin
                     { it.format.peakBitrate }
                 )
             )
-        } else {
-            logWarning("DownloadService", "No standalone-playable HLS variant found; falling back to highest bandwidth")
-            parsed.variants.maxByOrNull { it.format.peakBitrate }
         }
         return chosen?.let { extractVariantUrl(it) }
     }
