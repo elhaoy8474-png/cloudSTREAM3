@@ -147,7 +147,23 @@ class DownloadService : Service() {
         private fun send(context: Context, action: String, id: String?) {
             val intent = Intent(context, DownloadService::class.java).setAction(action)
             if (id != null) intent.putExtra(EXTRA_ID, id)
-            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (e: IllegalStateException) {
+                // Android 12+ refuses a foreground-service start once the app is no
+                // longer in the foreground (ForegroundServiceStartNotAllowedException),
+                // and that used to take the whole app down in the middle of a season
+                // download. Nothing is lost: every queued episode is already persisted,
+                // and the next time the app comes back ensure() starts the service and
+                // the queue carries on.
+                Log.w(TAG, "send(): service start refused for $action, will retry in the foreground", e)
+            } catch (e: SecurityException) {
+                Log.w(TAG, "send(): no permission to start the service for $action", e)
+            }
         }
     }
 

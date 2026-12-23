@@ -180,7 +180,10 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import java.util.Date
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -263,6 +266,12 @@ private fun directDataOf(response: LoadResponse): String? = when (response) {
     is LiveStreamLoadResponse -> response.dataUrl
     else -> null
 }
+
+/**
+ * Outlives any screen. Starting a season download is fire-and-forget from the UI's
+ * point of view: the queue keeps being built after he leaves the page.
+ */
+private val seasonQueueScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
 @Composable
 fun DetailsScreen(
@@ -636,7 +645,15 @@ private fun DetailsContent(
     fun downloadSeason(episodes: List<Episode>, preferredServer: String, preferredSubLang: String?) {
         isDownloadingSeason = true
         Toast.makeText(context, R.string.fetching_season_links, Toast.LENGTH_SHORT).show()
-        scope.launch {
+        // Started here, on the main thread, while the activity is still resumed:
+        // Android 12 refuses a foreground-service start from the background, and
+        // this is the one moment we are guaranteed to be allowed to ask.
+        DownloadService.ensure(context)
+        // Resolving links for a whole season takes minutes, and it used to run in
+        // the screen's own scope: leaving the page cancelled the loop, so the
+        // episodes that had not been queued yet were lost. It runs in a scope that
+        // outlives the screen now, and every episode is persisted as it is queued.
+        seasonQueueScope.launch {
             try {
                 val api = Engine.provider(response.apiName) ?: return@launch
                 var queued = 0
