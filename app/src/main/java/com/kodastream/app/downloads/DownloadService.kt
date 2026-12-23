@@ -900,7 +900,7 @@ class DownloadService : Service() {
                 if (attempt >= 5) {
                     // Last resort: nothing to resume from any more. Throw the
                     // partial file away, take a fresh link and start at zero.
-                    if (fullRestarts < MAX_FULL_RESTARTS && hasInternet()) {
+                    if (fullRestarts < MAX_FULL_RESTARTS && hasInternet() && !isNetworkError(t)) {
                         fullRestarts++
                         Log.w(TAG, "runDownload(): restarting id=$id from zero (full restart $fullRestarts)", t)
                         resetForRestart(id)
@@ -1163,8 +1163,12 @@ class DownloadService : Service() {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (t: Throwable) {
-                    // Never fail the download because the pool did: drop the
-                    // staged pieces and finish on one connection instead.
+                    // A network failure is not the pool's fault and not a reason to
+                    // throw work away: keep the staged pieces and let the queue park
+                    // and come back to them.
+                    if (isNetworkError(t)) throw t
+                    // Anything else: drop the staged pieces and finish on one
+                    // connection instead of failing the download.
                     logWarning(TAG, "Multi-connection download failed (${t.message}); falling back to one connection")
                     directTempDir(id).deleteRecursively()
                     DownloadStore.update(this, id) { d ->
@@ -1656,6 +1660,10 @@ class DownloadService : Service() {
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
+            // A dropped connection says nothing about the server's range support.
+            // Pretending it did made the downloader fall through to a single
+            // connection with no resume state, and start the file again.
+            if (isNetworkError(t)) throw t
             RangeProbe(supported = false, total = -1L)
         }
     }
@@ -2281,12 +2289,39 @@ internal object HostBreaker {
  * worth waiting out rather than spending the attempt budget on, and they are the
  * ones that must never leave a download marked failed.
  */
-internal fun isNetworkError(t: Throwable): Boolean =
-    t is UnknownHostException ||
-        t is SocketException ||
-        t is InterruptedIOException ||
-        t is SSLException ||
-        t is EOFException
+internal fun isNetworkError(t: Throwable): Boolean {
+    var cause: Throwable? = t
+    var depth = 0
+    while (cause != null && depth < 5) {
+        when (cause) {
+            is UnknownHostException,
+            is SocketException,
+            is InterruptedIOException,
+            is SSLException,
+            is EOFException,
+            is java.net.ConnectException,
+            is java.net.NoRouteToHostException -> return true
+            else -> {
+                // Okio reports a connection cut mid-body as a bare IOException, so
+                // the message is the only signal there is. Reading that as a real
+                // failure is what threw a partial file away when the network dropped.
+                val text = cause.message?.lowercase().orEmpty()
+                if (text.contains("unexpected end of stream") ||
+                    text.contains("connection reset") ||
+                    text.contains("broken pipe") ||
+                    text.contains("connection abort") ||
+                    text.contains("failed to connect") ||
+                    text.contains("timeout")
+                ) {
+                    return true
+                }
+            }
+        }
+        cause = cause.cause
+        depth++
+    }
+    return false
+}
 
 /** One small range request tells us whether a direct file can come in pieces. */
 internal class RangeProbe(val supported: Boolean, val total: Long)

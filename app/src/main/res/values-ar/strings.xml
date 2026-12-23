@@ -399,7 +399,7 @@
     <string name="download_speed">%1$s/ث</string>
     <string name="download_eta">باقي %1$s</string>
     <string name="download_done">تم التنزيل</string>
-    <string name="download_restarted_from_zero">السيرفر لا يدعم الاستكمال، جارٍ البدء من جديد</string>
+    <string name="download_restarted_from_zero">بدأ التحميل من الأول</string>
     <string name="downloads_resume_all">استئناف الكل</string>
     <string name="downloads_pause_all">إيقاف الكل</string>
     <string name="download_fraction">%1$d%%</string>
