@@ -6,6 +6,7 @@ import android.net.Uri
 import android.text.format.Formatter
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -41,6 +42,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -69,6 +71,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -88,6 +91,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.kodastream.app.R
 import com.kodastream.app.ui.fx.fxPress
 import com.kodastream.app.data.DetailsArgs
@@ -278,7 +282,7 @@ fun DownloadsScreen(
                 } else {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 20.dp),
+                        contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         items(groups, key = { it.key }) { group ->
@@ -506,9 +510,10 @@ private fun DownloadsTabs(
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
+        tonalElevation = 2.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
         Row(
             modifier = Modifier.padding(4.dp),
@@ -531,7 +536,7 @@ private fun DownloadsTabs(
                         .background(
                             MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = fill),
                         )
-                        .clickable { onSelect(value) }
+                        .pressable { onSelect(value) }
                         .padding(vertical = 10.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -578,15 +583,31 @@ private fun SeriesCard(
     } else {
         TransformOrigin(0f, 0.5f)
     }
+    // The card that is actually moving gets a coloured lift; an idle one sits
+    // flat. Elevation is what separates the two in the hand, not another colour.
+    val isActive = group.items.any { it.state == DownloadStore.STATE_DOWNLOADING }
+    val accent = MaterialTheme.colorScheme.secondary
+    val cardShape = RoundedCornerShape(22.dp)
     Surface(
-        shape = RoundedCornerShape(22.dp),
+        shape = cardShape,
         color = MaterialTheme.colorScheme.surfaceContainer,
+        tonalElevation = if (isActive) 6.dp else 1.dp,
         modifier = Modifier
             .fillMaxWidth()
+            .shadow(
+                elevation = if (isActive) 18.dp else 6.dp,
+                shape = cardShape,
+                ambientColor = if (isActive) accent.copy(alpha = 0.55f) else Color.Black,
+                spotColor = if (isActive) accent.copy(alpha = 0.55f) else Color.Black,
+            )
             .border(
                 width = 1.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-                shape = RoundedCornerShape(22.dp),
+                color = if (isActive) {
+                    accent.copy(alpha = 0.45f)
+                } else {
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+                },
+                shape = cardShape,
             ),
     ) {
         Column {
@@ -594,7 +615,7 @@ private fun SeriesCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .pressable { onToggleExpand() }
-                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                    .padding(horizontal = 16.dp, vertical = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -616,7 +637,11 @@ private fun SeriesCard(
                 ) {
                     Text(
                         text = group.title,
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 18.sp,
+                            lineHeight = 23.sp,
+                            letterSpacing = 0.sp,
+                        ),
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -630,7 +655,11 @@ private fun SeriesCard(
                     }
                     Text(
                         text = line,
-                        style = MaterialTheme.typography.labelMedium,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            letterSpacing = 0.1.sp,
+                        ),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -646,7 +675,7 @@ private fun SeriesCard(
                     ) {
                         val fill = animateFloatAsState(
                             targetValue = group.progress.coerceIn(0f, 1f),
-                            animationSpec = tween(600),
+                            animationSpec = tween(900, easing = FastOutSlowInEasing),
                             label = "groupBar",
                         )
                         // Scale the layer instead of re-measuring the bar: the animation
@@ -660,7 +689,14 @@ private fun SeriesCard(
                                     transformOrigin = barOrigin
                                 }
                                 .clip(CircleShape)
-                                .background(if (complete) SuccessGreen else MaterialTheme.colorScheme.secondary),
+                                .background(
+                                    Brush.horizontalGradient(
+                                        listOf(
+                                            (if (complete) SuccessGreen else accent).copy(alpha = 0.7f),
+                                            if (complete) SuccessGreen else accent,
+                                        ),
+                                    ),
+                                ),
                         )
                     }
                 }
@@ -888,8 +924,8 @@ private fun EpisodeRow(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { if (selecting) onToggleSelection() else onOpenActions() }
-            .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+            .pressable { if (selecting) onToggleSelection() else onOpenActions() }
+            .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(
@@ -908,13 +944,20 @@ private fun EpisodeRow(
                 val name = download.episodeTitle?.takeIf { it.isNotBlank() } ?: download.title
                 Text(
                     text = if (badge != null) "$badge  $name" else name,
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = 14.sp,
+                        lineHeight = 18.sp,
+                        fontWeight = FontWeight.Medium,
+                    ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = itemStatusLine(download),
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 11.5.sp,
+                        lineHeight = 15.sp,
+                    ),
                     color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -940,27 +983,34 @@ private fun EpisodeRow(
         if (download.state == DownloadStore.STATE_DOWNLOADING || download.state == DownloadStore.STATE_PAUSED) {
             val animated = animateFloatAsState(
                 targetValue = fraction.coerceIn(0f, 1f),
-                animationSpec = tween(400),
+                animationSpec = tween(700, easing = FastOutSlowInEasing),
                 label = "rowFill",
             )
             Box(
                 Modifier
                     .fillMaxWidth()
                     .padding(end = 4.dp)
-                    .height(3.dp)
+                    .height(4.dp)
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.surfaceContainerHighest),
             ) {
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .height(3.dp)
+                        .height(4.dp)
                         .graphicsLayer {
                             scaleX = animated.value
                             transformOrigin = barOrigin
                         }
                         .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.secondary),
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(
+                                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f),
+                                    MaterialTheme.colorScheme.secondary,
+                                ),
+                            ),
+                        ),
                 )
             }
         }
@@ -1201,9 +1251,16 @@ private fun QueueOverview(
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 3.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .shadow(
+                elevation = 8.dp,
+                shape = RoundedCornerShape(18.dp),
+                ambientColor = Color.Black,
+                spotColor = Color.Black,
+            )
             .border(
                 width = 1.dp,
                 color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
@@ -1318,7 +1375,10 @@ private fun EpisodeActionsSheet(
 ) {
     val badge = seasonEpisodeLabel(download.season, download.episode)
     val name = download.episodeTitle?.takeIf { it.isNotBlank() } ?: download.title
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    // Slides in on the platform's spring and opens fully: a half sheet here only
+    // ever hid the last action behind another gesture.
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1429,7 +1489,7 @@ private fun SheetAction(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .pressable(onClick = onClick)
             .padding(horizontal = 20.dp, vertical = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
