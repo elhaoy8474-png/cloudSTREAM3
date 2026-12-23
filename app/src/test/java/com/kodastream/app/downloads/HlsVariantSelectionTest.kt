@@ -89,9 +89,11 @@ class HlsVariantSelectionTest {
     }
 
     @Test
-    fun fallbackWhenNoVariantsAreStandalone() {
-        // Both variants have separate audio tracks. Neither is standalone playable.
-        // Fallback kicks in and picks the highest BANDWIDTH variant.
+    fun refusesWhenNoVariantsAreStandalone() {
+        // Both variants have separate audio tracks. Neither is standalone playable,
+        // so every one of them would save a silent file. The official CloudStream
+        // refuses this case, and so do we: the download fails with a reason instead
+        // of producing an episode that plays with no sound.
         val playlist = """
             #EXTM3U
             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-main",NAME="English",DEFAULT=YES,URI="audio/prog_index.m3u8"
@@ -102,7 +104,7 @@ class HlsVariantSelectionTest {
         """.trimIndent()
 
         val selected = selectDownloadVariant(playlist, baseUrl)
-        assertEquals("https://example.com/live/1080p_no_audio.m3u8", selected)
+        assertNull(selected)
     }
 
     @Test
