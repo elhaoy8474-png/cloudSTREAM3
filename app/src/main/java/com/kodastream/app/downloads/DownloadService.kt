@@ -103,6 +103,13 @@ class DownloadService : Service() {
 
         /** How many fresh links one run may ask the provider for before it gives up. */
         private const val MAX_LINK_REFRESHES = 3
+        /**
+         * How many times one run may throw the partial file away and start again
+         * from zero. This is the last resort, after every resume and retry has
+         * failed: a download that lost hours to a dead phone or a long outage is
+         * still better finished from the start than sitting at 40 percent forever.
+         */
+        private const val MAX_FULL_RESTARTS = 2
 
         /** A provider call for a fresh link must not hold the queue for minutes. */
         private const val REFRESH_TIMEOUT_MS = 60_000L
@@ -576,6 +583,38 @@ class DownloadService : Service() {
         }
     }
 
+    /**
+     * Throws the partial work away: the file, the staged pieces, every offset.
+     * Used only when a download can no longer be continued, so the next attempt
+     * fetches a fresh link and starts at byte zero instead of resuming into a
+     * broken state.
+     */
+    private fun resetForRestart(id: String): Boolean {
+        val record = DownloadStore.find(this, id) ?: return false
+        DownloadLocations.delete(this, record.fileUri)
+        runCatching { directTempDir(id).deleteRecursively() }
+        runCatching { segmentTempDir(id).deleteRecursively() }
+        DownloadStore.update(this, id) { d ->
+            d.copy(
+                fileUri = null,
+                receivedBytes = 0L,
+                totalBytes = 0L,
+                totalBytesApproximate = false,
+                hlsSegment = 0,
+                hlsSegmentOffset = 0L,
+                hlsInitWritten = false,
+                directPieces = 0,
+                directPieceOffset = 0L,
+                bytesPerSecond = 0L,
+                lastProgressAt = System.currentTimeMillis(),
+                restartedFromZero = true,
+                error = null,
+            )
+        }
+        DownloadStore.flush(this)
+        return true
+    }
+
     private suspend fun runDownload(id: String) {
         val record = DownloadStore.find(this, id) ?: run {
             Log.d(TAG, "runDownload(): record not found for id=$id")
@@ -602,6 +641,7 @@ class DownloadService : Service() {
         // several attempts. State changes made meanwhile end the run.
         var attempt = 0
         var refreshes = 0
+        var fullRestarts = 0
         var overloadAttempt = 0
         var lastReceivedBytes = record.receivedBytes
         var lastHlsSegment = record.hlsSegment
@@ -680,6 +720,20 @@ class DownloadService : Service() {
                     )
                     updateNotification()
                     return
+                }
+                // The stored link is dead and the provider has not given a usable
+                // one either. Start the whole file again before giving up: a fresh
+                // resolve often lands on a different server.
+                if (fullRestarts < MAX_FULL_RESTARTS && hasInternet()) {
+                    fullRestarts++
+                    Log.w(TAG, "runDownload(): link dead for id=$id, restarting from zero ($fullRestarts)")
+                    resetForRestart(id)
+                    refreshLink(id)
+                    attempt = 0
+                    refreshes = 0
+                    lastReceivedBytes = 0L
+                    lastHlsSegment = 0
+                    continue
                 }
                 DownloadStore.updateState(
                     this,
@@ -774,6 +828,17 @@ class DownloadService : Service() {
                             }
                             continue
                         }
+                        if (fullRestarts < MAX_FULL_RESTARTS) {
+                            fullRestarts++
+                            Log.w(TAG, "runDownload(): stalled for good on id=$id, restarting from zero ($fullRestarts)")
+                            resetForRestart(id)
+                            refreshLink(id)
+                            attempt = 0
+                            refreshes = 0
+                            lastReceivedBytes = 0L
+                            lastHlsSegment = 0
+                            continue
+                        }
                         DownloadStore.updateState(
                             this,
                             id,
@@ -801,6 +866,19 @@ class DownloadService : Service() {
                 }
                 attempt++
                 if (attempt >= 5) {
+                    // Last resort: nothing to resume from any more. Throw the
+                    // partial file away, take a fresh link and start at zero.
+                    if (fullRestarts < MAX_FULL_RESTARTS && hasInternet()) {
+                        fullRestarts++
+                        Log.w(TAG, "runDownload(): restarting id=$id from zero (full restart $fullRestarts)", t)
+                        resetForRestart(id)
+                        refreshLink(id)
+                        attempt = 0
+                        refreshes = 0
+                        lastReceivedBytes = 0L
+                        lastHlsSegment = 0
+                        continue
+                    }
                     Log.e(TAG, "runDownload(): max attempts reached for id=$id", t)
                     DownloadStore.updateState(
                         this,
