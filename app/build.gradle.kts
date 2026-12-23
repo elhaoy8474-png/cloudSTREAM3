@@ -29,6 +29,14 @@ android {
         // Empty on forks that do not configure Supabase; the account page says so.
         buildConfigField("String", "SUPABASE_URL", "\"$supabaseUrl\"")
         buildConfigField("String", "SUPABASE_ANON_KEY", "\"$supabaseAnonKey\"")
+        // The APK carried four sets of native libraries (arm64-v8a, armeabi-v7a,
+        // x86, x86_64), and three of them can never load on a real phone. The
+        // release build is arm64 only, which is what every device this ships to
+        // uses; the x86 builds stay available through the debug variant for an
+        // emulator. Roughly halves the APK.
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     // CI decodes the stable release keystore from secrets. There is deliberately no
@@ -225,5 +233,6 @@ dependencies {
     implementation(libs.ax.media3.exoplayer.dash)
     implementation(libs.ax.media3.exoplayer.hls)
     implementation(libs.ax.media3.ui)
+    implementation(libs.ax.media3.effect)
     implementation(libs.ax.media3.datasource.okhttp)
 }

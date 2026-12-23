@@ -44,6 +44,7 @@ import com.lagradost.cloudstream3.LoadResponse
 import com.kodastream.app.R
 import com.kodastream.app.data.AppPrefs
 import com.kodastream.app.databinding.FragmentPlayerBinding
+import com.kodastream.app.databinding.FiltersDialogBinding
 import com.kodastream.app.databinding.PlayerCustomLayoutBinding
 import com.kodastream.app.databinding.SpeedDialogBinding
 import com.kodastream.app.databinding.SubtitleOffsetBinding
@@ -71,6 +72,16 @@ import com.lagradost.cloudstream3.utils.videoskip.VideoSkipStamp
 import kotlin.math.roundToInt
 
 private const val SUBTITLE_DELAY_BUNDLE_KEY = "subtitle_delay"
+private const val MAX_PLAYBACK_SPEED = 3.5f
+private const val MIN_PLAYBACK_SPEED = 0.1f
+
+/** "1x", "1.25x", "2.5x" — trailing zeros trimmed so the speed badge stays compact. */
+internal fun formatSpeedValue(speed: Float): String {
+    val number = String.format(java.util.Locale.US, "%.2f", speed)
+        .trimEnd('0')
+        .trimEnd('.')
+    return "${number}x"
+}
 
 // All the UI Logic for the player
 @OptIn(UnstableApi::class)
@@ -106,7 +117,6 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
 
     protected var androidTVInterfaceOffSeekTime = 10000L
     protected var androidTVInterfaceOnSeekTime = 30000L
-    protected var playBackSpeedEnabled = false
     protected var playerResizeEnabled = false
     protected var playerRotateEnabled = true
     protected var rotatedManually = false
@@ -558,8 +568,7 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
         try {
             DataStoreHelper.playBackSpeed = speed
             playerBinding?.playerSpeedBtt?.text =
-                getString(R.string.player_speed_text_format).format(speed)
-                    .replace(".0x", "x")
+                getString(R.string.player_speed_text_format, formatSpeedValue(speed))
         } catch (e: Exception) {
             // the format string was wrong
             logError(e)
@@ -701,11 +710,11 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
     @SuppressLint("SetTextI18n")
     fun updateSpeedDialogBinding(binding: SpeedDialogBinding) {
         val speed = player.getPlaybackSpeed()
-        binding.speedText.text = "%.2fx".format(speed).replace(".0x", "x")
+        binding.speedText.text = formatSpeedValue(speed)
         // Android crashes if you don't round to an exact step size
         binding.speedBar.value =
-            (speed.coerceIn(0.1f, 2.0f) / binding.speedBar.stepSize).roundToInt()
-                .toFloat() * binding.speedBar.stepSize
+            (speed.coerceIn(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED) / binding.speedBar.stepSize)
+                .roundToInt().toFloat() * binding.speedBar.stepSize
     }
 
     private fun showSpeedDialog() {
@@ -724,6 +733,9 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
             binding.speed125 to 1.25f,
             binding.speed150 to 1.5f,
             binding.speed200 to 2.0f,
+            binding.speed250 to 2.5f,
+            binding.speed300 to 3.0f,
+            binding.speed350 to 3.5f,
         )) {
             view.setOnClickListener {
                 setPlayBackSpeed(speed)
@@ -732,12 +744,12 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
         }
 
         binding.speedMinus.setOnClickListener {
-            setPlayBackSpeed(maxOf((player.getPlaybackSpeed() - 0.1f), 0.1f))
+            setPlayBackSpeed(maxOf((player.getPlaybackSpeed() - 0.1f), MIN_PLAYBACK_SPEED))
             updateSpeedDialogBinding(binding)
         }
 
         binding.speedPlus.setOnClickListener {
-            setPlayBackSpeed(minOf((player.getPlaybackSpeed() + 0.1f), 2.0f))
+            setPlayBackSpeed(minOf((player.getPlaybackSpeed() + 0.1f), MAX_PLAYBACK_SPEED))
             updateSpeedDialogBinding(binding)
         }
 
@@ -771,6 +783,143 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
         this.selectSpeedDialog = dialog
         dialog.show()
         //}
+    }
+
+    // Same obtainStyledAttributes false positive as showCompressorDialog.
+    @SuppressLint("ResourceType")
+    private fun showFiltersDialog() {
+        val act = activity ?: return
+        val csPlayer = player as? CS3IPlayer ?: return
+        val binding = FiltersDialogBinding.inflate(LayoutInflater.from(act))
+        var current = VideoFilterSettings.load(act)
+        var animeCurrent = Anime4KSettings.load(act)
+
+        val sliders = listOf(
+            Triple(binding.filterBrightnessBar, binding.filterBrightnessLabel, R.string.filters_brightness),
+            Triple(binding.filterContrastBar, binding.filterContrastLabel, R.string.filters_contrast),
+            Triple(binding.filterSaturationBar, binding.filterSaturationLabel, R.string.filters_saturation),
+            Triple(binding.filterGammaBar, binding.filterGammaLabel, R.string.filters_gamma),
+            Triple(binding.filterHueBar, binding.filterHueLabel, R.string.filters_hue),
+            Triple(binding.filterSharpenBar, binding.filterSharpenLabel, R.string.filters_sharpen),
+        )
+        val presets = listOf(
+            VideoFilterPreset.DEFAULT to binding.filtersPresetDefault,
+            VideoFilterPreset.ANIME to binding.filtersPresetAnime,
+            VideoFilterPreset.CINEMA to binding.filtersPresetCinema,
+            VideoFilterPreset.WARM to binding.filtersPresetWarm,
+            VideoFilterPreset.COLD to binding.filtersPresetCold,
+            VideoFilterPreset.NIGHT to binding.filtersPresetNight,
+            VideoFilterPreset.GRAYSCALE to binding.filtersPresetGrayscale,
+            VideoFilterPreset.VIBRANT to binding.filtersPresetVibrant,
+            VideoFilterPreset.VINTAGE to binding.filtersPresetVintage,
+            VideoFilterPreset.HIGH_CONTRAST to binding.filtersPresetHighContrast,
+        )
+        val modeButtons = listOf(
+            Anime4KMode.A to binding.anime4kModeA,
+            Anime4KMode.B to binding.anime4kModeB,
+            Anime4KMode.C to binding.anime4kModeC,
+            Anime4KMode.A_PLUS to binding.anime4kModeAPlus,
+            Anime4KMode.B_PLUS to binding.anime4kModeBPlus,
+            Anime4KMode.C_PLUS to binding.anime4kModeCPlus,
+        )
+        val qualityButtons = listOf(
+            Anime4KQuality.FAST to binding.anime4kQualityFast,
+            Anime4KQuality.BALANCED to binding.anime4kQualityBalanced,
+            Anime4KQuality.HIGH to binding.anime4kQualityHigh,
+        )
+
+        fun styleButton(button: MaterialButton, active: Boolean) {
+            val ta = act.obtainStyledAttributes(
+                if (active) R.style.WhiteButton else R.style.BlackButton,
+                intArrayOf(
+                    com.google.android.material.R.attr.backgroundTint,
+                    android.R.attr.textColor,
+                ),
+            )
+            button.backgroundTintList = ta.getColorStateList(0)
+            ta.getColorStateList(1)?.let { button.setTextColor(it) }
+            ta.recycle()
+        }
+
+        fun refresh() {
+            val values = listOf(
+                current.brightness, current.contrast, current.saturation,
+                current.gamma, current.hue, current.sharpen,
+            )
+            sliders.forEachIndexed { index, (bar, label, nameRes) ->
+                label.text = act.getString(
+                    R.string.filters_value_format,
+                    act.getString(nameRes),
+                    values[index],
+                )
+                if (!bar.isPressed) bar.value = values[index].toFloat()
+            }
+            val activePreset = VideoFilterPreset.matching(current)
+            presets.forEach { (preset, button) -> styleButton(button, preset == activePreset) }
+            binding.anime4kSwitch.isChecked = animeCurrent.enabled
+            modeButtons.forEach { (mode, button) -> styleButton(button, mode == animeCurrent.mode) }
+            qualityButtons.forEach { (quality, button) ->
+                styleButton(button, quality == animeCurrent.quality)
+            }
+        }
+
+        fun apply(settings: VideoFilterSettings) {
+            current = settings
+            csPlayer.setVideoFilters(settings)
+            VideoFilterSettings.save(act, settings)
+            refresh()
+        }
+
+        fun applyAnime(settings: Anime4KSettings) {
+            animeCurrent = settings
+            csPlayer.setAnime4K(settings)
+            Anime4KSettings.save(act, settings)
+            refresh()
+        }
+
+        sliders.forEachIndexed { index, (bar, _, _) ->
+            bar.addOnChangeListener { _, value, fromUser ->
+                if (!fromUser) return@addOnChangeListener
+                val v = value.toInt()
+                apply(
+                    when (index) {
+                        0 -> current.copy(brightness = v)
+                        1 -> current.copy(contrast = v)
+                        2 -> current.copy(saturation = v)
+                        3 -> current.copy(gamma = v)
+                        4 -> current.copy(hue = v)
+                        else -> current.copy(sharpen = v)
+                    }
+                )
+            }
+        }
+        presets.forEach { (preset, button) ->
+            button.setOnClickListener { apply(preset.settings) }
+        }
+        modeButtons.forEach { (mode, button) ->
+            button.setOnClickListener { applyAnime(animeCurrent.copy(mode = mode)) }
+        }
+        qualityButtons.forEach { (quality, button) ->
+            button.setOnClickListener { applyAnime(animeCurrent.copy(quality = quality)) }
+        }
+        binding.anime4kSwitch.setOnCheckedChangeListener { _, checked ->
+            if (checked == animeCurrent.enabled) return@setOnCheckedChangeListener
+            val next = if (checked && animeCurrent.mode == Anime4KMode.OFF) {
+                animeCurrent.copy(enabled = true, mode = Anime4KMode.A)
+            } else {
+                animeCurrent.copy(enabled = checked)
+            }
+            applyAnime(next)
+        }
+        binding.filtersResetBtt.setOnClickListener { apply(VideoFilterSettings()) }
+
+        refresh()
+
+        val dialog = AlertDialog.Builder(act, R.style.AlertDialogCustom)
+            .setView(binding.root)
+            .create()
+        dialog.setOnDismissListener { activity?.hideSystemUI() }
+        dialog.show()
     }
 
     // getColorStateList(index) on a TypedArray built from a raw intArrayOf(...) can't be
@@ -1151,6 +1300,7 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
             binding.playerRotateBtt,
             binding.playerResizeBtt,
             binding.playerSpeedBtt,
+            binding.playerFiltersBtt,
             binding.playerSubtitleOffsetBtt,
             binding.playerSourcesBtt,
             binding.playerCompressorBtt,
@@ -1521,10 +1671,6 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
                     )
                         .toLong() * 1000L
 
-                playBackSpeedEnabled = settingsManager.getBoolean(
-                    ctx.getString(R.string.playback_speed_enabled_key),
-                    false
-                )
                 playBackCompressorEnabled = settingsManager.getBoolean(
                     ctx.getString(R.string.compressor_enabled_key),
                     false
@@ -1554,7 +1700,6 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
                                 ?: currentQualityProfile
             }
             playerBinding?.apply {
-                playerSpeedBtt.isVisible = playBackSpeedEnabled
                 playerCompressorBtt.isVisible = playBackCompressorEnabled
                 if (playBackCompressorEnabled) {
                     restoreCompressorSettings()
@@ -1628,6 +1773,11 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
             playerSpeedBtt.setOnClickListener {
                 autoHide()
                 showSpeedDialog()
+            }
+
+            playerFiltersBtt.setOnClickListener {
+                autoHide()
+                showFiltersDialog()
             }
 
             playerCompressorBtt.setOnClickListener {

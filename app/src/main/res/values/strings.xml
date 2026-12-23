@@ -96,6 +96,8 @@
     <string name="uninstall">Uninstall</string>
     <string name="plugin_down">Reported as down by the repository</string>
     <string name="plugin_not_loaded">Could not be loaded</string>
+    <string name="extension_settings">Extension settings</string>
+    <string name="extension_settings_failed">Could not open extension settings</string>
     <string name="no_extensions_title">Nothing installed</string>
     <string name="no_extensions_hint">Extensions add the providers this app reads content from. Browse a repository to install some.</string>
     <string name="no_repos_title">No repositories</string>
@@ -417,7 +419,9 @@
     <string name="settings_keep_screen_on">Keep screen on</string>
     <string name="settings_keep_screen_on_summary">Prevents the screen from turning off while watching</string>
     <string name="settings_hold_speedup">Hold to speed up</string>
-    <string name="settings_hold_speedup_summary">Press and hold the video to play at 2x; release to go back.</string>
+    <string name="settings_hold_speedup_summary">Press and hold the video to play at the chosen speed; release to go back.</string>
+    <string name="settings_player_hold_speed">Hold-to-speed-up speed</string>
+    <string name="settings_player_hold_speed_summary">Playback speed used while you press and hold the video.</string>
     <string name="downloads_episodes_count">%d episodes</string>
     <string name="downloads_delete_title">Delete title</string>
     <string name="downloads_delete_title_confirm">Delete this title and all its downloaded episodes?</string>
@@ -498,7 +502,44 @@
 <string name="player_notification_channel_description">The player notification for controlling the playback from the background</string>
 <string name="player_notification_channel_name">Player notifications</string>
 <string name="player_resize_enabled_key">player_resize_enabled_key</string>
-<string name="player_speed_text_format" formatted="true">Speed (%.2fx)</string>
+<string name="player_speed_text_format" formatted="true">Speed (%1$s)</string>
+<string name="player_filters">Filters</string>
+<string name="filters_title">Video filters</string>
+<string name="filters_presets">Presets</string>
+<string name="filters_reset">Reset</string>
+<string name="filters_hint">Changes apply to the video immediately.</string>
+<string name="filters_value_format" formatted="true">%1$s: %2$d</string>
+<string name="filters_brightness">Brightness</string>
+<string name="filters_contrast">Contrast</string>
+<string name="filters_saturation">Saturation</string>
+<string name="filters_gamma">Gamma</string>
+<string name="filters_hue">Hue</string>
+<string name="filters_sharpen">Sharpness</string>
+<string name="filters_preset_default">Default</string>
+<string name="filters_preset_anime">Vivid Anime</string>
+<string name="filters_preset_cinema">Cinema</string>
+<string name="filters_preset_warm">Warm</string>
+<string name="filters_preset_cold">Cold</string>
+<string name="filters_preset_night">Night Mode</string>
+<string name="filters_preset_grayscale">Grayscale</string>
+<string name="filters_preset_vibrant">Vibrant</string>
+<string name="filters_preset_vintage">Vintage</string>
+<string name="filters_preset_high_contrast">High Contrast</string>
+<string name="filters_anime4k_title">Anime4K Upscaling</string>
+<string name="filters_anime4k_hint">Upscales anime video with Anime4K GLSL shaders. HDR video passes through.</string>
+<string name="filters_anime4k_enable">Enable Anime4K upscaling</string>
+<string name="filters_anime4k_mode">Mode</string>
+<string name="filters_anime4k_quality">Quality</string>
+<string name="filters_anime4k_mode_a">A</string>
+<string name="filters_anime4k_mode_b">B</string>
+<string name="filters_anime4k_mode_c">C</string>
+<string name="filters_anime4k_mode_a_plus">A+</string>
+<string name="filters_anime4k_mode_b_plus">B+</string>
+<string name="filters_anime4k_mode_c_plus">C+</string>
+<string name="filters_anime4k_quality_fast">Fast</string>
+<string name="filters_anime4k_quality_balanced">Balanced</string>
+<string name="filters_anime4k_quality_high">High</string>
+<string name="speedup_speed_key">speedup_speed_key</string>
 <string name="prefer_limit_title_key">prefer_limit_title_key</string>
 <string name="prefer_media_type_key">prefer_media_type_key_2</string>
 <string name="prefer_title_limit_key">prefer_title_limit</string>

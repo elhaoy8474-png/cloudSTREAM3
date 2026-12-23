@@ -155,6 +155,39 @@ class CS3IPlayer : IPlayer {
             field = value
         }
 
+    private val videoFiltersEffect = VideoFiltersEffect()
+    private var anime4KEffect = Anime4KEffect()
+    private var anime4KSettings = Anime4KSettings()
+
+    /**
+     * Applies AniZen's colour filters. Safe while playing: the effect reads the
+     * settings every frame, so no pipeline rebuild happens on value changes.
+     */
+    fun setVideoFilters(settings: VideoFilterSettings) {
+        videoFiltersEffect.settings = settings
+    }
+
+    /**
+     * Enables, disables or reconfigures Anime4K upscaling. A fresh effect instance
+     * makes Media3 rebuild the pipeline with the new shader chain.
+     */
+    fun setAnime4K(settings: Anime4KSettings) {
+        if (settings == anime4KSettings) return
+        anime4KSettings = settings
+        anime4KEffect = Anime4KEffect().also { it.settings = settings }
+        applyVideoEffects()
+    }
+
+    private fun applyVideoEffects() {
+        exoPlayer?.setVideoEffects(
+            if (anime4KSettings.isActive) {
+                listOf(videoFiltersEffect, anime4KEffect)
+            } else {
+                listOf(videoFiltersEffect)
+            },
+        )
+    }
+
     var cacheSize = 0L
     var simpleCacheSize = 0L
     var videoBufferMs = 0L
@@ -1335,6 +1368,13 @@ class CS3IPlayer : IPlayer {
                 audioSources = audioSources,
                 onlineSource = onlineSource,
             )
+            // Must be set before prepare() so the effect pipeline is created; values
+            // themselves can change at any time afterwards. CS3IPlayer is recreated
+            // between videos, so reload the saved values each time.
+            videoFiltersEffect.settings = VideoFilterSettings.load(context)
+            anime4KSettings = Anime4KSettings.load(context)
+            anime4KEffect = Anime4KEffect().also { it.settings = anime4KSettings }
+            applyVideoEffects()
 
             event(PlayerAttachedEvent(exoPlayer))
             exoPlayer?.prepare()

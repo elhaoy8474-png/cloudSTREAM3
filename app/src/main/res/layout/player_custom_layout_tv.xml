@@ -1102,16 +1102,26 @@
                             style="@style/VideoButtonTV"
                             android:nextFocusLeft="@id/player_resize_btt"
 
-                            android:nextFocusRight="@id/player_subtitle_offset_btt"
+                            android:nextFocusRight="@id/player_filters_btt"
                             android:nextFocusUp="@id/player_pause_play"
-                            android:nextFocusDown="@id/player_subtitle_offset_btt"
+                            android:nextFocusDown="@id/player_filters_btt"
                             app:icon="@drawable/ic_baseline_speed_24"
                             tools:text="Speed" />
 
                         <com.google.android.material.button.MaterialButton
-                            android:id="@+id/player_subtitle_offset_btt"
+                            android:id="@+id/player_filters_btt"
                             style="@style/VideoButtonTV"
                             android:nextFocusLeft="@id/player_speed_btt"
+                            android:nextFocusRight="@id/player_subtitle_offset_btt"
+                            android:nextFocusUp="@id/player_pause_play"
+                            android:nextFocusDown="@id/player_subtitle_offset_btt"
+                            android:text="@string/player_filters"
+                            app:icon="@drawable/ic_baseline_tune_24" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/player_subtitle_offset_btt"
+                            style="@style/VideoButtonTV"
+                            android:nextFocusLeft="@id/player_filters_btt"
                             android:nextFocusRight="@id/player_sources_btt"
                             android:nextFocusUp="@id/player_pause_play"
                             android:nextFocusDown="@id/player_sources_btt"
@@ -1192,18 +1202,28 @@
     <com.google.android.material.button.MaterialButton
         android:id="@+id/player_speedup_button"
         style="@style/Widget.MaterialComponents.Button.OutlinedButton"
-        android:layout_width="45dp"
-        android:layout_height="45dp"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
         android:layout_gravity="center_horizontal"
         android:layout_marginTop="70dp"
+        android:minWidth="45dp"
+        android:minHeight="45dp"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
         android:clickable="false"
+        android:focusable="false"
         android:textAllCaps="false"
+        android:textColor="@color/textColor"
+        android:textSize="14sp"
+        android:textStyle="bold"
         android:visibility="gone"
         app:icon="@drawable/speedup"
         app:iconGravity="top"
+        app:iconPadding="2dp"
         app:iconTint="@color/textColor"
         app:rippleColor="?attr/colorPrimary"
         android:backgroundTint="@color/player_speedup_scrim"
+        tools:text="2x"
         tools:visibility="visible" />
 
 

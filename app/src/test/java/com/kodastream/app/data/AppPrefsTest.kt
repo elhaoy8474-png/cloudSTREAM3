@@ -64,4 +64,13 @@ class AppPrefsTest {
         assertEquals("fx_glow", AppPrefs.KEY_FX_GLOW)
         assertEquals("fx_sound", AppPrefs.KEY_FX_SOUND)
     }
+
+    @Test
+    fun holdSpeedAcceptsOnlySupportedMultipliers() {
+        assertEquals(listOf(2f, 2.5f, 3f, 3.5f), AppPrefs.PLAYER_HOLD_SPEED_OPTIONS)
+        assertEquals(2.5f, AppPrefs.sanitizePlayerHoldSpeed(2.5f))
+        assertEquals(3.5f, AppPrefs.sanitizePlayerHoldSpeed(3.5f))
+        assertEquals(2f, AppPrefs.sanitizePlayerHoldSpeed(7f))
+        assertEquals(2f, AppPrefs.sanitizePlayerHoldSpeed(0f))
+    }
 }
