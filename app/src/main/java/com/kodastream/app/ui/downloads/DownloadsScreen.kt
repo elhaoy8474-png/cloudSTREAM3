@@ -520,8 +520,14 @@ private fun DownloadsTabs(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             listOf(
-                DownloadTab.ACTIVE to stringResource(R.string.downloads_tab_active, activeCount),
-                DownloadTab.COMPLETED to stringResource(R.string.downloads_tab_completed, completedCount),
+                DownloadTab.ACTIVE to stringResource(
+                    R.string.downloads_tab_active,
+                    activeCount.toString(),
+                ),
+                DownloadTab.COMPLETED to stringResource(
+                    R.string.downloads_tab_completed,
+                    completedCount.toString(),
+                ),
             ).forEach { (value, label) ->
                 val isSelected = tab == value
                 val fill by animateFloatAsState(
@@ -628,7 +634,9 @@ private fun SeriesCard(
                 val complete = group.progress >= 0.999f
                 ProgressRing(
                     progress = group.progress,
-                    label = String.format(Locale.getDefault(), "%d%%", (group.progress * 100).toInt()),
+                    // Latin digits: with Arabic-Indic numerals a five renders as a
+                    // ring that reads as a zero, which made a full queue look empty.
+                    label = String.format(Locale.US, "%d%%", (group.progress * 100).toInt()),
                     accent = if (complete) SuccessGreen else MaterialTheme.colorScheme.secondary,
                 )
                 Column(
@@ -973,6 +981,15 @@ private fun EpisodeRow(
                             onPlay()
                         }
                     }
+                    // A failed episode carries its retry on the row itself: digging
+                    // into the sheet to find it was a step too many.
+                    if (download.state == DownloadStore.STATE_FAILED) {
+                        RoundIcon(
+                            Icons.Rounded.Refresh,
+                            stringResource(R.string.cd_download_retry),
+                            tint = MaterialTheme.colorScheme.secondary,
+                        ) { onAction(DownloadAction.RETRY) }
+                    }
                     RoundIcon(Icons.Rounded.MoreVert, stringResource(R.string.downloads_episode_actions)) {
                         onOpenActions()
                     }
@@ -1300,39 +1317,49 @@ private fun QueueOverview(
                     QueueStat(failed, stringResource(R.string.manga_downloads_failed), MaterialTheme.colorScheme.error)
                 }
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = stringResource(R.string.downloads_queue_running, running, items.size),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
+            Text(
+                text = stringResource(
+                    R.string.downloads_queue_running,
+                    running.toString(),
+                    items.size.toString(),
+                ),
+                style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+            // Three actions and a counter cannot share one line at this width: the
+            // counter got squeezed into a vertical column of single characters. The
+            // actions get their own row, each with the same weight.
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 if (failed > 0) {
-                    TextButton(onClick = onRetryFailed) {
-                        Text(
-                            text = stringResource(R.string.downloads_retry_failed),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
+                    QueueAction(
+                        label = stringResource(R.string.downloads_retry_failed),
+                        color = MaterialTheme.colorScheme.error,
+                        onClick = onRetryFailed,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
                 if (running + queued > 0) {
-                    TextButton(onClick = onPauseAll) {
-                        Text(
-                            text = stringResource(R.string.downloads_pause_all),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    QueueAction(
+                        label = stringResource(R.string.downloads_pause_all),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        onClick = onPauseAll,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
                 if (paused + failed > 0) {
-                    TextButton(onClick = onResumeAll) {
-                        Text(
-                            text = stringResource(R.string.downloads_resume_all),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.secondary,
-                        )
-                    }
+                    QueueAction(
+                        label = stringResource(R.string.downloads_resume_all),
+                        color = MaterialTheme.colorScheme.secondary,
+                        onClick = onResumeAll,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
         }
@@ -1359,6 +1386,33 @@ private fun QueueStat(value: Int, label: String, color: Color) {
             text = label,
             style = MaterialTheme.typography.labelSmall,
             color = color,
+        )
+    }
+}
+
+/** One bulk action in the queue panel: same weight, one line, never wrapped. */
+@Composable
+private fun QueueAction(
+    label: String,
+    color: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(color.copy(alpha = 0.12f))
+            .pressable(onClick = onClick)
+            .padding(vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
+            color = color,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

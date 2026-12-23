@@ -361,6 +361,9 @@ object DownloadLocations {
         return true
     }
 
+    /** Refuse to start a file when the volume is this close to full. */
+    private const val MIN_FREE_BYTES = 200L * 1024L * 1024L
+
     /** What the settings row shows: the picked folder's name, or the default path. */
     fun readableLocation(context: Context): String {
         val tree = AppPrefs.downloadTreeUri(context)?.let { Uri.parse(it) }
@@ -406,26 +409,82 @@ object DownloadLocations {
         return Uri.fromFile(File(dir, fileName)).toString()
     }
 
-    fun ensureTarget(context: Context, download: DownloadStore.Download, fresh: Boolean): String? {
+    /** Why a target file could not be made, so the screen can say which one it was. */
+    enum class TargetFailure { NO_FOLDER, NO_SPACE, CREATE_REFUSED }
+
+    data class TargetFile(val uri: String? = null, val failure: TargetFailure? = null)
+
+    /** Free bytes on the volume the downloads land on, or -1 when it cannot be read. */
+    private fun freeBytes(context: Context): Long = try {
+        val anchor = defaultDir(context)
+        var dir: File? = anchor
+        while (dir != null && !dir.exists()) dir = dir.parentFile
+        if (dir == null) -1L else StatFs(dir.absolutePath).availableBytes
+    } catch (_: Throwable) {
+        -1L
+    }
+
+    /**
+     * Creates (or re-uses for resume) the target file.
+     *
+     * A fresh start removes any earlier partial file of the same name first. If the
+     * provider still refuses to create the document - a leftover of the same name it
+     * will not overwrite, or a display name it dislikes - it retries with a
+     * disambiguated name and then with a short generated one, and only then reports
+     * failure. This is the step that used to end as the single message "Cannot create
+     * the target file" on episodes that had a stale partial file behind them.
+     */
+    fun ensureTarget(context: Context, download: DownloadStore.Download, fresh: Boolean): TargetFile {
         // Resuming: the record already points at a file that still exists.
         if (!fresh) {
             download.fileUri?.let { uri ->
-                if (exists(context, uri)) return uri
+                if (exists(context, uri)) return TargetFile(uri)
             }
         }
 
-        val folderUri = download.folderUri ?: resolveFolder(context, download) ?: return null
+        val folderUri = download.folderUri ?: resolveFolder(context, download)
+            ?: return TargetFile(failure = TargetFailure.NO_FOLDER)
+
+        val free = freeBytes(context)
+        if (free in 0 until MIN_FREE_BYTES) return TargetFile(failure = TargetFailure.NO_SPACE)
+
         val mime = if (download.isHls) "video/mp2t" else "video/mp4"
+        val baseName = download.fileName.substringBeforeLast('.').take(120)
+        val extension = download.fileName.substringAfterLast('.', "")
+
         if (folderUri.startsWith("content://")) {
-            val folder = folderDoc(context, folderUri) ?: return null
+            val folder = folderDoc(context, folderUri) ?: return TargetFile(failure = TargetFailure.NO_FOLDER)
             if (fresh) folder.findFile(download.fileName)?.delete()
-            val created = folder.createFile(mime, download.fileName.substringBeforeLast('.'))
-            return created?.uri?.toString()
+            // Three tries, cheapest first: the plain name, then a disambiguated one,
+            // then a short generated one that no provider can object to.
+            val names = listOf(
+                baseName,
+                "$baseName (2)".take(120),
+                shortTargetName(download, extension),
+            )
+            for (name in names) {
+                val created = runCatching { folder.createFile(mime, name) }.getOrNull()
+                if (created != null) return TargetFile(created.uri.toString())
+            }
+            return TargetFile(failure = TargetFailure.CREATE_REFUSED)
         }
-        val folder = File(Uri.parse(folderUri).path!!)
-        folder.mkdirs()
+
+        val folder = File(Uri.parse(folderUri).path ?: return TargetFile(failure = TargetFailure.NO_FOLDER))
+        if (!folder.exists() && !folder.mkdirs()) return TargetFile(failure = TargetFailure.NO_FOLDER)
+        if (!folder.canWrite()) return TargetFile(failure = TargetFailure.NO_FOLDER)
         if (fresh) File(folder, download.fileName).delete()
-        return Uri.fromFile(File(folder, download.fileName)).toString()
+        return TargetFile(Uri.fromFile(File(folder, download.fileName)).toString())
+    }
+
+    /** A name that fits any filesystem: season/episode plus a short hash, no long title. */
+    private fun shortTargetName(download: DownloadStore.Download, extension: String): String {
+        val tag = if (download.season != null || download.episode != null) {
+            "S%02dE%02d".format(download.season ?: 1, download.episode ?: 1)
+        } else {
+            "video"
+        }
+        val hash = Integer.toHexString(download.id.hashCode()).take(6)
+        return if (extension.isBlank()) "$tag-$hash" else "$tag-$hash.$extension"
     }
 
     // ---- one folder per title ----

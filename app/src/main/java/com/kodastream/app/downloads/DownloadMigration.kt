@@ -91,7 +91,7 @@ object DownloadMigration {
             context,
             recordWith(sourceUri, folderUri, fileName),
             fresh = true,
-        ) ?: return null
+        ).uri ?: return null
         context.contentResolver.openInputStream(sourceDoc.uri)?.use { input ->
             DownloadLocations.openOutput(context, target, append = false).use { output ->
                 input.copyTo(output)

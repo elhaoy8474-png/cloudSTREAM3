@@ -408,6 +408,8 @@
     <string name="download_link_expired_retry">انتهت صلاحية الرابط، اضغط ↻ للتجديد</string>
     <string name="download_error_stalled">التنزيل مش بيتقدم، جرّب تاني</string>
     <string name="download_error_no_audio">المصدر ده مفيهوش نسخة فيها صوت. اختار مصدر تاني.</string>
+    <string name="download_error_no_folder">مش قادر يوصل لمجلد التنزيلات. اختار المجلد تاني من الإعدادات.</string>
+    <string name="download_error_target_file">التخزين رفض إنشاء الملف. فرّغ مساحة أو اختار مجلد تاني.</string>
     <string name="download_error_plan_changed">المصدر اتغير في النص، اضغط ↻ لتبدأه من الأول</string>
     <string name="downloads_empty_title">لا توجد تنزيلات بعد</string>
     <string name="downloads_empty_hint">نزّل الحلقات والأفلام لمشاهدتها دون اتصال.</string>
@@ -1116,8 +1118,8 @@
     <string name="download_waiting_network">في انتظار الشبكة</string>
     <string name="downloads_summary">%1$d ملف · %2$s</string>
     <string name="downloads_open_screen">كل التنزيلات</string>
-    <string name="downloads_tab_active">نشط (%1$d)</string>
-    <string name="downloads_tab_completed">مكتمل (%1$d)</string>
+    <string name="downloads_tab_active">نشط (%1$s)</string>
+    <string name="downloads_tab_completed">مكتمل (%1$s)</string>
     <string name="downloads_group_line">%1$d حلقات • %2$s</string>
     <string name="downloads_select">تحديد</string>
     <string name="downloads_selection_count">تم تحديد %1$d</string>
@@ -1128,7 +1130,7 @@
     <string name="downloads_completed_empty_title">لا يوجد مكتمل بعد</string>
     <string name="downloads_completed_empty_hint">الملفات المكتملة تظهر هنا، جاهزة للمشاهدة دون اتصال.</string>
     <string name="downloads_queue_title">قائمة التنزيلات</string>
-    <string name="downloads_queue_running">%1$d من %2$d قيد التنفيذ</string>
+    <string name="downloads_queue_running">%1$s من %2$s قيد التنفيذ</string>
     <string name="downloads_retry_failed">إعادة محاولة الفاشلة</string>
     <string name="downloads_show_all_episodes">عرض كل الحلقات · %1$d</string>
     <string name="downloads_show_less">عرض أقل</string>

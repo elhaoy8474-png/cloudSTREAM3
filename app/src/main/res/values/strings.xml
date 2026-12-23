@@ -399,6 +399,8 @@
     <string name="download_link_expired_retry">Link expired, tap retry to renew</string>
     <string name="download_error_stalled">Download is not progressing, try again</string>
     <string name="download_error_no_audio">This source has no video with sound. Pick another source.</string>
+    <string name="download_error_no_folder">Cannot reach the downloads folder. Pick it again in Settings.</string>
+    <string name="download_error_target_file">Storage refused to create the file. Free some space or pick another folder.</string>
     <string name="download_error_plan_changed">The source changed mid-download, tap retry to start it again</string>
     <string name="downloads_empty_title">No downloads yet</string>
     <string name="downloads_empty_hint">Download episodes and movies to watch them offline.</string>
@@ -1224,8 +1226,8 @@
     <string name="download_waiting_network">Waiting for the network</string>
     <string name="downloads_summary">%1$d files · %2$s</string>
     <string name="downloads_open_screen">All downloads</string>
-    <string name="downloads_tab_active">Active (%1$d)</string>
-    <string name="downloads_tab_completed">Completed (%1$d)</string>
+    <string name="downloads_tab_active">Active (%1$s)</string>
+    <string name="downloads_tab_completed">Completed (%1$s)</string>
     <string name="downloads_group_line">%1$d episodes · %2$s</string>
     <string name="downloads_select">Select</string>
     <string name="downloads_selection_count">%1$d selected</string>
@@ -1236,7 +1238,7 @@
     <string name="downloads_completed_empty_title">Nothing finished yet</string>
     <string name="downloads_completed_empty_hint">Finished files land here, ready to play offline.</string>
     <string name="downloads_queue_title">Download queue</string>
-    <string name="downloads_queue_running">%1$d of %2$d running</string>
+    <string name="downloads_queue_running">%1$s of %2$s running</string>
     <string name="downloads_retry_failed">Retry failed</string>
     <string name="downloads_show_all_episodes">Show all %1$d episodes</string>
     <string name="downloads_show_less">Show less</string>

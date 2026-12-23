@@ -760,6 +760,22 @@ class DownloadService : Service() {
                 )
                 updateNotification()
                 return
+            } catch (e: TargetFileException) {
+                val message = when (e.failure) {
+                    DownloadLocations.TargetFailure.NO_FOLDER -> getString(R.string.download_error_no_folder)
+                    DownloadLocations.TargetFailure.NO_SPACE -> getString(R.string.download_error_space)
+                    else -> getString(R.string.download_error_target_file)
+                }
+                Log.e(TAG, "runDownload(): target file refused for id=$id (${e.failure})", e)
+                DownloadStore.updateState(
+                    this,
+                    id,
+                    DownloadStore.STATE_FAILED,
+                    message,
+                    DownloadStore.FAILURE_OTHER,
+                )
+                updateNotification()
+                return
             } catch (e: NoAudioVariantException) {
                 Log.w(TAG, "runDownload(): no variant with audio for id=$id", e)
                 DownloadStore.updateState(
@@ -932,6 +948,13 @@ class DownloadService : Service() {
      * play silent, so it stops here with a reason instead.
      */
     internal class NoAudioVariantException : IOException("No HLS variant with audio")
+
+    /**
+     * The target file could not be created at all. [failure] says which step refused,
+     * so the row can name the reason instead of one generic sentence.
+     */
+    internal class TargetFileException(val failure: DownloadLocations.TargetFailure?) :
+        IOException("Cannot create the target file: $failure")
 
     /** One place that turns a status code into the right exception. */
     private fun httpFailure(code: Int): IOException = when {
@@ -1109,8 +1132,8 @@ class DownloadService : Service() {
     private suspend fun downloadDirect(id: String, job: Job?) {
         val record = DownloadStore.find(this, id) ?: return
         val resume = record.receivedBytes > 0
-        var uri = DownloadLocations.ensureTarget(this, record, fresh = !resume)
-            ?: throw IOException("Cannot create the target file")
+        val target = DownloadLocations.ensureTarget(this, record, fresh = !resume)
+        var uri = target.uri ?: throw TargetFileException(target.failure)
         var startOffset = if (resume) DownloadLocations.fileLength(this, uri) else 0L
 
         val client = clientFor(record)
@@ -1176,8 +1199,8 @@ class DownloadService : Service() {
             if (decision == ResumeAction.RESTART_FROM_ZERO) {
                 logWarning("DownloadService", "Server ignored Range, restarting from 0")
                 DownloadLocations.delete(this, uri)
-                uri = DownloadLocations.ensureTarget(this, record, fresh = true)
-                    ?: throw IOException("Cannot create the target file")
+                val again = DownloadLocations.ensureTarget(this, record, fresh = true)
+                uri = again.uri ?: throw TargetFileException(again.failure)
                 startOffset = 0L
                 DownloadStore.update(this, id) { d -> d.copy(restartedFromZero = true) }
             }
@@ -1257,8 +1280,8 @@ class DownloadService : Service() {
     private suspend fun downloadHls(id: String, job: Job?) {
         val record = DownloadStore.find(this, id) ?: return
         val resume = record.hlsSegment > 0 || record.hlsInitWritten
-        val uri = DownloadLocations.ensureTarget(this, record, fresh = !resume)
-            ?: throw IOException("Cannot create the target file")
+        val target = DownloadLocations.ensureTarget(this, record, fresh = !resume)
+        val uri = target.uri ?: throw TargetFileException(target.failure)
 
         val playlistUrl = record.linkUrl
         var text = fetchText(playlistUrl, record)
