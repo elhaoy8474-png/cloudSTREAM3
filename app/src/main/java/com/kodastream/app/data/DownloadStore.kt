@@ -414,16 +414,6 @@ object DownloadLocations {
 
     data class TargetFile(val uri: String? = null, val failure: TargetFailure? = null)
 
-    /** Free bytes on the volume the downloads land on, or -1 when it cannot be read. */
-    private fun freeBytes(context: Context): Long = try {
-        val anchor = defaultDir(context)
-        var dir: File? = anchor
-        while (dir != null && !dir.exists()) dir = dir.parentFile
-        if (dir == null) -1L else StatFs(dir.absolutePath).availableBytes
-    } catch (_: Throwable) {
-        -1L
-    }
-
     /**
      * Creates (or re-uses for resume) the target file.
      *
