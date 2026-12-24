@@ -35,17 +35,19 @@ class ServerOverloadTest {
     }
 
     @Test
-    fun serverOverloadErrorMessageAdvisesLoweringConcurrency() {
+    fun serverOverloadErrorMessageNamesTheServerNotTheSetting() {
+        // The old message blamed his concurrency setting. A 502 is the host's problem,
+        // and lowering the setting only made one download run at a time.
         assertEquals(
-            "Server busy (HTTP 502). Please lower 'Max concurrent downloads' in Settings.",
+            "Server busy (HTTP 502). Tap retry to try this episode again.",
             serverOverloadErrorMessage(502),
         )
         assertEquals(
-            "Server busy (HTTP 503). Please lower 'Max concurrent downloads' in Settings.",
+            "Server busy (HTTP 503). Tap retry to try this episode again.",
             serverOverloadErrorMessage(503),
         )
         assertEquals(
-            "Server busy (HTTP 429). Please lower 'Max concurrent downloads' in Settings.",
+            "Server busy (HTTP 429). Tap retry to try this episode again.",
             serverOverloadErrorMessage(429),
         )
     }

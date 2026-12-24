@@ -128,6 +128,14 @@ class DownloadService : Service() {
          */
         private const val NO_PROGRESS_DEADLINE_MS = 10L * 60L * 1_000L
 
+        /**
+         * Overload strikes before a download asks for a different mirror, and before it
+         * stops being retried at all. A 502 is the host's mood, not a broken file, so the
+         * item is parked and retried far longer than a real error would be.
+         */
+        private const val OVERLOAD_STRIKES_BEFORE_MIRROR = 3
+        private const val OVERLOAD_STRIKES_LIMIT = 6
+
         const val ACTION_START = "com.kodastream.app.downloads.START"
         const val ACTION_PAUSE = "com.kodastream.app.downloads.PAUSE"
         const val ACTION_RESUME = "com.kodastream.app.downloads.RESUME"
@@ -169,6 +177,12 @@ class DownloadService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val active = HashMap<String, Job>()
+    /**
+     * Consecutive HTTP 502/503/429 answers per download, kept across the parks so the
+     * third strike can ask the provider for another mirror instead of knocking on the
+     * same overloaded server forever. Cleared as soon as the file moves.
+     */
+    private val overloadStrikes = HashMap<String, Int>()
     private lateinit var notifications: NotificationManager
     private var lastNotificationAt = 0L
     private var lastNotificationSignature: String? = null
@@ -537,8 +551,19 @@ class DownloadService : Service() {
 
             val availableSlots = calculateAvailableSlots(max, active.size)
             if (availableSlots > 0) {
+                // A host that is resting must not be probed by the rest of the queue. The
+                // breaker is opened by parkForRetry for overload and network failures; the
+                // old pump ignored it, so every other episode walked straight into the same
+                // dead server and the queue looked like it was stopping and starting.
+                val hostReady = queuedItems.filter { hostReadyAt(it.linkUrl) <= now }
+                if (hostReady.size < queuedItems.size) {
+                    Log.d(
+                        TAG,
+                        "pump(): ${queuedItems.size - hostReady.size} queued item(s) held back by a resting host",
+                    )
+                }
                 val toStart = selectQueuedCandidates(
-                    queued = queuedItems,
+                    queued = hostReady,
                     activeIds = active.keys,
                     availableSlots = availableSlots,
                 )
@@ -598,6 +623,14 @@ class DownloadService : Service() {
                 // Come back when the earliest parked item is due again. A network
                 // callback is quicker, this is the fallback when one never arrives.
                 waiting.map { it.retryAt }
+                    .filter { it > now }
+                    .minOrNull()
+                    ?.let { due ->
+                        pumpHandler?.postDelayed({ requestPump() }, (due - now).coerceAtLeast(1_000L))
+                    }
+                // A queue held back only by a resting host has no retryAt of its own, so
+                // come back when the earliest breaker closes or it would never start again.
+                queuedItems.map { hostReadyAt(it.linkUrl) }
                     .filter { it > now }
                     .minOrNull()
                     ?.let { due ->
@@ -667,7 +700,6 @@ class DownloadService : Service() {
         var attempt = 0
         var refreshes = 0
         var fullRestarts = 0
-        var overloadAttempt = 0
         var lastReceivedBytes = record.receivedBytes
         var lastHlsSegment = record.hlsSegment
 
@@ -808,17 +840,36 @@ class DownloadService : Service() {
                 updateNotification()
                 return
             } catch (e: ServerOverloadException) {
+                // An overloaded server is the host's problem, not this file's. This used
+                // to sleep right here, inside the job: the coroutine kept its slot for
+                // the whole backoff, so with two slots allowed only one file was ever
+                // moving and the panel sat at "1 downloading" while the other slot
+                // snoozed. Hand it back to the queue instead: the slot is released now,
+                // the bytes stay on disk, and the item returns when the host has rested.
                 val current = DownloadStore.find(this, id)
                 val currentBytes = current?.receivedBytes ?: 0L
                 val currentSegment = current?.hlsSegment ?: 0
-                if (currentBytes > lastReceivedBytes || currentSegment > lastHlsSegment) {
-                    overloadAttempt = 0
+                val advanced = currentBytes > lastReceivedBytes || currentSegment > lastHlsSegment
+                if (advanced) {
                     lastReceivedBytes = currentBytes
                     lastHlsSegment = currentSegment
                 }
-
-                if (overloadAttempt >= 3) {
-                    Log.e(TAG, "runDownload(): max overload retries reached for id=$id", e)
+                val strikes = synchronized(active) {
+                    val count = if (advanced) 1 else (overloadStrikes[id] ?: 0) + 1
+                    overloadStrikes[id] = count
+                    count
+                }
+                // The same mirror keeps answering 502 while it is overloaded, so from
+                // the third strike on ask the provider for another one, the way the
+                // player walks its mirror list. refreshLink keeps the partial file only
+                // when the new link serves the same container.
+                val refreshed = if (strikes >= OVERLOAD_STRIKES_BEFORE_MIRROR) {
+                    refreshLink(id)
+                } else {
+                    LinkRefresh.FAILED
+                }
+                if (strikes >= OVERLOAD_STRIKES_LIMIT && refreshed != LinkRefresh.REFRESHED) {
+                    Log.e(TAG, "runDownload(): server stayed busy for id=$id after $strikes strikes", e)
                     DownloadStore.updateState(
                         this,
                         id,
@@ -829,17 +880,13 @@ class DownloadService : Service() {
                     updateNotification()
                     return
                 }
-
-                overloadAttempt++
-                val waitSec = serverOverloadBackoffDelaySeconds(overloadAttempt)
-                Log.w(TAG, "Server overloaded (HTTP ${e.code}), retrying in $waitSec seconds...")
-                delay(waitSec * 1_000L)
-
-                // Re-read: the user may have paused or cancelled meanwhile.
-                if (DownloadStore.find(this, id)?.state != DownloadStore.STATE_DOWNLOADING) {
-                    Log.d(TAG, "runDownload(): state changed while backing off for id=$id, aborting")
-                    return
-                }
+                Log.w(
+                    TAG,
+                    "Server overloaded (HTTP ${e.code}) for id=$id, strike $strikes, " +
+                        "mirror refresh=$refreshed, parking",
+                )
+                parkForRetry(id, "overload")
+                return
             } catch (t: Throwable) {
                 Log.w(TAG, "runDownload(): attempt $attempt failed for id=$id: ${t.message}")
                 if (AppPrefs.downloadWifiOnly(this) && !isOnWifi()) {
@@ -981,6 +1028,12 @@ class DownloadService : Service() {
      * The pump starts it again when the delay is up, and a network callback starts
      * it the moment the link is back, so a dropout of any length costs nothing.
      */
+    /** When the host behind [url] may be probed again, or 0 when it is not resting. */
+    private fun hostReadyAt(url: String): Long {
+        val remaining = HostBreaker.remaining(HostBreaker.hostOf(url))
+        return if (remaining > 0L) System.currentTimeMillis() + remaining else 0L
+    }
+
     private fun parkForRetry(id: String, reason: String) {
         // A host that has been failing for everything else gets a longer rest, so
         // eleven episodes cannot each probe the same dead server every twenty seconds.
@@ -1004,11 +1057,13 @@ class DownloadService : Service() {
         pumpHandler?.postDelayed({ requestPump() }, wait)
     }
 
-    /** Marks a download that is making progress, which is what the deadline watches. */
-    private fun touchProgress(id: String) {
+    /** Marks a download that is making progress, which is what the deadline watches. */    private fun touchProgress(id: String) {
         DownloadStore.update(this, id) { it.copy(lastProgressAt = System.currentTimeMillis()) }
         val host = DownloadStore.find(this, id)?.linkUrl?.let { HostBreaker.hostOf(it) } ?: ""
         HostBreaker.succeed(host)
+        // A file that is moving is not being refused by its server, so the next 502
+        // starts the strike count again.
+        synchronized(active) { overloadStrikes.remove(id) }
     }
 
     /** True when the active network claims internet access at all. */
@@ -2254,7 +2309,7 @@ internal fun downloadAdvanced(lastBytes: Long, lastSegment: Int, bytes: Long, se
  */
 internal object HostBreaker {
     /** Consecutive failures that open a host's breaker, and how long it stays open. */
-    private const val THRESHOLD = 5
+    private const val THRESHOLD = 3
     private const val OPEN_MS = 60_000L
 
     private val failures = HashMap<String, Int>()
@@ -2787,4 +2842,4 @@ internal fun serverOverloadBackoffDelaySeconds(attempt: Int): Int = when (attemp
  * Pure helper for the error message shown when server overload retries are exhausted.
  */
 internal fun serverOverloadErrorMessage(code: Int): String =
-    "Server busy (HTTP $code). Please lower 'Max concurrent downloads' in Settings."
+    "Server busy (HTTP $code). Tap retry to try this episode again."
