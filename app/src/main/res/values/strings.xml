@@ -411,6 +411,12 @@
     <string name="downloads_delete_confirm_text">The files will be removed from storage.</string>
     <string name="downloads_clear_selection">Cancel selection</string>
     <string name="downloads_delete_confirm_bulk">Delete %1$s files, %2$s? The files will be removed from storage and this cannot be undone.</string>
+    <string name="downloads_trash_title">Trash</string>
+    <string name="downloads_trash_summary">%1$s files · %2$s · kept for 7 days</string>
+    <string name="downloads_trash_visible">The folder is visible in a file manager as "KodaStream Trash".</string>
+    <string name="downloads_trash_hidden">No download folder was picked, so this trash sits in the app\'s own storage and only the app can open it.</string>
+    <string name="downloads_trash_restore">Restore all</string>
+    <string name="downloads_trash_empty">Empty trash</string>
     <string name="downloads_delete_file">Delete</string>
     <string name="dl_permission_lost">Folder permission lost - using the default location</string>
     <string name="download_notification_channel">Downloads</string>

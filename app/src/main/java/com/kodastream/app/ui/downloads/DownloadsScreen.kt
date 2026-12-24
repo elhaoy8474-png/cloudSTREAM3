@@ -62,6 +62,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -128,6 +129,11 @@ fun DownloadsScreen(
     LaunchedEffect(Unit) {
         DownloadStore.entries.collect { updated -> updated?.let { downloads = it } }
     }
+    // Seven days, then gone. Nothing newer is removed on its own.
+    LaunchedEffect(trashVersion) {
+        DownloadLocations.purgeExpiredTrash(context)
+        trashEntries = DownloadLocations.trashEntries(context)
+    }
 
     var tab by remember { mutableStateOf(DownloadTab.ACTIVE) }
     var selected by remember { mutableStateOf(setOf<String>()) }
@@ -135,6 +141,9 @@ fun DownloadsScreen(
     var pendingDelete by remember { mutableStateOf<List<Download>?>(null) }
     var showClearAll by remember { mutableStateOf(false) }
     var actionSheet by remember { mutableStateOf<Download?>(null) }
+    var showTrash by remember { mutableStateOf(false) }
+    var trashEntries by remember { mutableStateOf(DownloadLocations.trashEntries(context)) }
+    var trashVersion by remember { mutableStateOf(0) }
 
     val active = remember(downloads) { filterDownloads(downloads, DownloadTab.ACTIVE) }
     val completed = remember(downloads) { filterDownloads(downloads, DownloadTab.COMPLETED) }
@@ -211,6 +220,8 @@ fun DownloadsScreen(
                 count = downloads.size,
                 spaceUsed = spaceUsed,
                 selecting = selecting,
+                trashCount = trashEntries.size,
+                onOpenTrash = { showTrash = true },
                 onBack = onBack,
                 onSelectAll = { selected = shown.map { it.id }.toSet() },
                 onDeleteAll = { showClearAll = true },
@@ -347,6 +358,75 @@ fun DownloadsScreen(
         }
     }
 
+    if (showTrash) {
+        val entries = trashEntries
+        val size = entries.sumOf { it.sizeBytes }
+        val visible = DownloadLocations.trashIsVisible(context)
+        AlertDialog(
+            onDismissRequest = { showTrash = false },
+            title = { Text(stringResource(R.string.downloads_trash_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        stringResource(
+                            R.string.downloads_trash_summary,
+                            entries.size.toString(),
+                            Formatter.formatFileSize(context, size),
+                        ),
+                    )
+                    Text(
+                        stringResource(
+                            if (visible) R.string.downloads_trash_visible
+                            else R.string.downloads_trash_hidden,
+                        ),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        entries.forEach { entry ->
+                            val restored = DownloadLocations.restoreFromTrash(context, entry)
+                            if (restored != null) {
+                                entry.recordJson?.let { json ->
+                                    runCatching {
+                                        val record = com.google.gson.Gson()
+                                            .fromJson(json, Download::class.java)
+                                        DownloadStore.enqueue(
+                                            context,
+                                            record.copy(fileUri = restored),
+                                        )
+                                    }
+                                }
+                                DownloadLocations.forgetTrashEntry(context, entry)
+                            }
+                        }
+                        trashVersion++
+                        showTrash = false
+                    },
+                ) {
+                    Text(stringResource(R.string.downloads_trash_restore))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        entries.forEach { DownloadLocations.purgeTrashEntry(context, it) }
+                        trashVersion++
+                        showTrash = false
+                    },
+                ) {
+                    Text(
+                        text = stringResource(R.string.downloads_trash_empty),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+        )
+    }
+
     pendingDelete?.let { records ->
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
@@ -365,6 +445,7 @@ fun DownloadsScreen(
                     deleteRecords(context, records)
                     selected = emptySet()
                     pendingDelete = null
+                    trashVersion++
                 }) {
                     Text(stringResource(R.string.downloads_delete_file))
                 }
@@ -398,6 +479,7 @@ fun DownloadsScreen(
                     deleteRecords(context, DownloadStore.current(context))
                     selected = emptySet()
                     showClearAll = false
+                    trashVersion++
                 }) {
                     Text(stringResource(R.string.downloads_delete_file))
                 }
@@ -439,7 +521,16 @@ fun DownloadsScreen(
 private fun deleteRecords(context: android.content.Context, records: List<Download>) {
     if (records.isEmpty()) return
     records.forEach { download ->
-        DownloadLocations.delete(context, download.fileUri)
+        // Into the trash first. A file that could not be moved stays where it is and
+        // keeps its record, so a failed move never loses anything.
+        val trashed = DownloadLocations.moveToTrash(
+            context,
+            download,
+            runCatching { com.google.gson.Gson().toJson(download) }.getOrNull(),
+        )
+        if (trashed == null && download.fileUri != null && DownloadLocations.exists(context, download.fileUri)) {
+            return@forEach
+        }
         DownloadLocations.delete(context, download.subtitleUri)
         DownloadLocations.delete(context, download.posterUri)
         DownloadStore.remove(context, download.id)
@@ -454,6 +545,8 @@ private fun DownloadsHeader(
     count: Int,
     spaceUsed: Long,
     selecting: Boolean,
+    trashCount: Int,
+    onOpenTrash: () -> Unit,
     onBack: () -> Unit,
     onSelectAll: () -> Unit,
     onDeleteAll: () -> Unit,
@@ -495,6 +588,15 @@ private fun DownloadsHeader(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        if (trashCount > 0 && !selecting) {
+            IconButton(onClick = onOpenTrash) {
+                Icon(
+                    imageVector = Icons.Rounded.RestoreFromTrash,
+                    contentDescription = stringResource(R.string.downloads_trash_title),
+                    tint = MaterialTheme.colorScheme.secondary,
+                )
+            }
+        }
         if (count > 0 && !selecting) {
             IconButton(onClick = onSelectAll) {
                 Icon(
@@ -504,12 +606,14 @@ private fun DownloadsHeader(
                 )
             }
         }
-        IconButton(onClick = onDeleteAll) {
-            Icon(
-                imageVector = Icons.Rounded.DeleteSweep,
-                contentDescription = stringResource(R.string.downloads_delete_all),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        if (count > 0 && !selecting) {
+            IconButton(onClick = onDeleteAll) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteSweep,
+                    contentDescription = stringResource(R.string.downloads_delete_all),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }

@@ -420,6 +420,12 @@
     <string name="downloads_delete_confirm_text">سيتم حذف الملفات من التخزين.</string>
     <string name="downloads_clear_selection">إلغاء التحديد</string>
     <string name="downloads_delete_confirm_bulk">هتحذف %1$s ملف بحجم %2$s؟ الملفات هتتشال من التخزين ومش هينفع ترجعها.</string>
+    <string name="downloads_trash_title">سلة المهملات</string>
+    <string name="downloads_trash_summary">%1$s ملف · %2$s · بتفضل ٧ أيام</string>
+    <string name="downloads_trash_visible">المجلد ظاهر في مدير الملفات باسم "KodaStream Trash".</string>
+    <string name="downloads_trash_hidden">مفيش مجلد تنزيلات متحدد، فالسلة جوه تخزين التطبيق ومحدش يقدر يفتحها غيره.</string>
+    <string name="downloads_trash_restore">استعادة الكل</string>
+    <string name="downloads_trash_empty">تفريغ السلة</string>
     <string name="downloads_delete_file">حذف</string>
     <string name="dl_permission_lost">فُقد إذن المجلد — يتم استخدام الموقع الافتراضي</string>
     <string name="download_notification_channel">التنزيلات</string>

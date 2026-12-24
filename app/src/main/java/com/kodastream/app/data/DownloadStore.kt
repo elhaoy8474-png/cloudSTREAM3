@@ -620,6 +620,169 @@ object DownloadLocations {
         false
     }
 
+    // ---- trash ----
+    //
+    // A delete moves the file into a folder instead of unlinking it, so a stray
+    // press can be undone. The folder sits inside the tree he picked, where a file
+    // manager can see it; without a picked tree it lives beside the default folder
+    // and only the app can reach it, which the screen says out loud.
+
+    /** One file waiting in the trash, with everything needed to put it back. */
+    data class TrashEntry(
+        val name: String = "",
+        val sizeBytes: Long = 0L,
+        val deletedAt: Long = 0L,
+        val originalFileUri: String? = null,
+        val originalFolderUri: String? = null,
+        val trashUri: String = "",
+        /** The Download record, serialised, so a restore returns it exactly as it was. */
+        val recordJson: String? = null,
+    )
+
+    private const val TRASH_KEY = "downloads_trash_v1"
+    private const val TRASH_FOLDER = "KodaStream Trash"
+
+    /** Seven days, as promised. Nothing purges sooner on its own. */
+    const val TRASH_RETENTION_MS = 7L * 24L * 60L * 60L * 1000L
+
+    fun trashEntries(context: Context): List<TrashEntry> =
+        context.getKey<Array<TrashEntry>>(TRASH_KEY)?.toList() ?: emptyList()
+
+    private fun saveTrash(context: Context, entries: List<TrashEntry>) {
+        context.setKey(TRASH_KEY, entries.toTypedArray())
+    }
+
+    fun trashSizeBytes(context: Context): Long = trashEntries(context).sumOf { it.sizeBytes }
+
+    /** The trash folder, created on demand. Null only when storage refuses. */
+    fun trashFolder(context: Context): String? {
+        val tree = validTree(context)
+        if (tree != null) {
+            val existing = tree.listFiles().firstOrNull { it.isDirectory && it.name == TRASH_FOLDER }
+            if (existing != null) return existing.uri.toString()
+            return tree.createDirectory(TRASH_FOLDER)?.uri?.toString()
+        }
+        val dir = File(defaultDir(context), "Trash")
+        if (!dir.exists() && !dir.mkdirs()) return null
+        return Uri.fromFile(dir).toString()
+    }
+
+    /** True when the trash is somewhere a file manager can see it. */
+    fun trashIsVisible(context: Context): Boolean = validTree(context) != null
+
+    /**
+     * Moves [download]'s file into the trash and returns its entry, or null when
+     * nothing moved. The source file is only ever removed after the copy is
+     * verified: a failed move leaves the original exactly where it was.
+     */
+    fun moveToTrash(context: Context, download: Download, recordJson: String?): TrashEntry? {
+        val fileUri = download.fileUri ?: return null
+        if (!exists(context, fileUri)) return null
+        val folder = trashFolder(context) ?: return null
+        val size = fileLength(context, fileUri)
+        val name = download.fileName.ifBlank { "download" }
+        val movedUri = moveFile(context, fileUri, download.folderUri, folder, name) ?: return null
+        val entry = TrashEntry(
+            name = name,
+            sizeBytes = size,
+            deletedAt = System.currentTimeMillis(),
+            originalFileUri = fileUri,
+            originalFolderUri = download.folderUri,
+            trashUri = movedUri,
+            recordJson = recordJson,
+        )
+        saveTrash(context, trashEntries(context) + entry)
+        return entry
+    }
+
+    /**
+     * A same-provider move when the provider supports it, otherwise a verified copy
+     * followed by a delete of the source. Any failure before the copy is complete
+     * leaves the source untouched.
+     */
+    private fun moveFile(
+        context: Context,
+        fileUri: String,
+        sourceFolderUri: String?,
+        targetFolderUri: String,
+        name: String,
+    ): String? {
+        if (fileUri.startsWith("content://") && targetFolderUri.startsWith("content://")) {
+            val source = Uri.parse(fileUri)
+            val parent = sourceFolderUri?.let { Uri.parse(it) }
+            val target = Uri.parse(targetFolderUri)
+            if (parent != null) {
+                val moved = runCatching {
+                    DocumentsContract.moveDocument(context.contentResolver, source, parent, target)
+                }.getOrNull()
+                if (moved != null) return moved.toString()
+            }
+            // Copy into the trash, verify the byte count, and only then delete.
+            val folder = folderDoc(context, targetFolderUri) ?: return null
+            val created = folder.createFile("application/octet-stream", name) ?: return null
+            val copied = runCatching {
+                context.contentResolver.openInputStream(source)?.use { input ->
+                    context.contentResolver.openOutputStream(created.uri)?.use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                fileLength(context, created.uri.toString())
+            }.getOrNull() ?: return null
+            val original = fileLength(context, fileUri)
+            if (copied <= 0L || (original > 0L && copied < original)) {
+                // Incomplete copy: keep the source, drop the bad copy.
+                runCatching { created.delete() }
+                return null
+            }
+            if (!delete(context, fileUri)) {
+                // The source would not go: keep it and drop the copy rather than
+                // leaving two files behind and a record pointing at neither.
+                runCatching { created.delete() }
+                return null
+            }
+            return created.uri.toString()
+        }
+        // Plain file paths: a rename inside the same volume is instant.
+        val source = File(Uri.parse(fileUri).path ?: return null)
+        val dir = File(Uri.parse(targetFolderUri).path ?: return null)
+        if (!dir.exists() && !dir.mkdirs()) return null
+        val destination = File(dir, name)
+        if (source.renameTo(destination)) return Uri.fromFile(destination).toString()
+        return null
+    }
+
+    /** Puts a trashed file back where it came from. Null when it could not be restored. */
+    fun restoreFromTrash(context: Context, entry: TrashEntry): String? {
+        val target = entry.originalFolderUri?.takeIf { folderExists(context, it) }
+            ?: validTree(context)?.uri?.toString()
+            ?: return null
+        return moveFile(context, entry.trashUri, null, target, entry.name)
+    }
+
+    /** Drops one entry from the list. Does not touch the file. */
+    fun forgetTrashEntry(context: Context, entry: TrashEntry) {
+        saveTrash(context, trashEntries(context).filterNot { it.trashUri == entry.trashUri })
+    }
+
+    /** Deletes the trashed file for good and forgets it. */
+    fun purgeTrashEntry(context: Context, entry: TrashEntry) {
+        delete(context, entry.trashUri)
+        forgetTrashEntry(context, entry)
+    }
+
+    /**
+     * Removes files that have sat in the trash longer than the retention window.
+     * Returns how many went. Nothing newer is ever removed here, whatever the size.
+     */
+    fun purgeExpiredTrash(context: Context, now: Long = System.currentTimeMillis()): Int {
+        val entries = trashEntries(context)
+        val expired = expiredTrash(entries, now)
+        if (expired.isEmpty()) return 0
+        expired.forEach { delete(context, it.trashUri) }
+        saveTrash(context, entries - expired.toSet())
+        return expired.size
+    }
+
     fun fileLength(context: Context, uriString: String): Long = when {
         uriString.startsWith("content://") ->
             DocumentFile.fromSingleUri(context, Uri.parse(uriString))?.length() ?: 0
@@ -770,3 +933,13 @@ object DownloadLocations {
     fun shouldBlockForSpace(freeBytes: Long, remainingBytes: Long): Boolean =
         freeBytes in 0 until remainingBytes
 }
+
+/**
+ * The entries old enough to go. Pure, so the retention rule can be tested without
+ * a device: nothing inside the window is ever returned, whatever the trash size.
+ */
+internal fun expiredTrash(
+    entries: List<DownloadLocations.TrashEntry>,
+    now: Long,
+): List<DownloadLocations.TrashEntry> =
+    entries.filter { it.deletedAt > 0L && now - it.deletedAt > DownloadLocations.TRASH_RETENTION_MS }
