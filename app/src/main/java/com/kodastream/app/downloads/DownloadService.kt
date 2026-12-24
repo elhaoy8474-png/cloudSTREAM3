@@ -354,13 +354,22 @@ class DownloadService : Service() {
 
             ACTION_CANCEL -> {
                 if (id != null) {
-                    val job = synchronized(active) { active.remove(id) }
-                    job?.cancel()
-                    DownloadStore.find(this, id)?.let { d ->
-                        DownloadLocations.delete(this, d.fileUri)
-                        DownloadLocations.delete(this, d.posterUri)
+                    val record = DownloadStore.find(this, id)
+                    // Cancelling is not deleting. A finished download is his file on
+                    // disk, and this action used to wipe it - which is how a stray
+                    // press on a select-all selection destroyed every download he had.
+                    // Only an explicit delete removes a completed file.
+                    if (record != null && record.state == DownloadStore.STATE_DONE) {
+                        Log.d(TAG, "cancel(): ignoring id=$id, the download is finished")
+                    } else {
+                        val job = synchronized(active) { active.remove(id) }
+                        job?.cancel()
+                        record?.let { d ->
+                            DownloadLocations.delete(this, d.fileUri)
+                            DownloadLocations.delete(this, d.posterUri)
+                        }
+                        DownloadStore.remove(this, id)
                     }
-                    DownloadStore.remove(this, id)
                 }
                 requestPump()
             }

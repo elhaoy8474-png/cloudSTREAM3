@@ -409,6 +409,8 @@
     <string name="downloads_delete_all">Delete all downloads</string>
     <string name="downloads_delete_confirm_title">Delete this file?</string>
     <string name="downloads_delete_confirm_text">The files will be removed from storage.</string>
+    <string name="downloads_clear_selection">Cancel selection</string>
+    <string name="downloads_delete_confirm_bulk">Delete %1$s files, %2$s? The files will be removed from storage and this cannot be undone.</string>
     <string name="downloads_delete_file">Delete</string>
     <string name="dl_permission_lost">Folder permission lost - using the default location</string>
     <string name="download_notification_channel">Downloads</string>

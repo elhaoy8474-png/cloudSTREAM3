@@ -340,10 +340,6 @@ fun DownloadsScreen(
                         downloads.filter { it.id in selected }.forEach { DownloadService.pause(context, it.id) }
                         selected = emptySet()
                     },
-                    onCancel = {
-                        downloads.filter { it.id in selected }.forEach { DownloadService.cancel(context, it.id) }
-                        selected = emptySet()
-                    },
                     onDelete = { pendingDelete = downloads.filter { it.id in selected } },
                     onClear = { selected = emptySet() },
                 )
@@ -355,7 +351,15 @@ fun DownloadsScreen(
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text(stringResource(R.string.downloads_delete_confirm_title)) },
-            text = { Text(stringResource(R.string.downloads_delete_confirm_text)) },
+            text = {
+                Text(
+                    stringResource(
+                        R.string.downloads_delete_confirm_bulk,
+                        records.size.toString(),
+                        Formatter.formatFileSize(context, records.sumOf { it.receivedBytes }),
+                    ),
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     deleteRecords(context, records)
@@ -377,7 +381,18 @@ fun DownloadsScreen(
         AlertDialog(
             onDismissRequest = { showClearAll = false },
             title = { Text(stringResource(R.string.downloads_delete_all)) },
-            text = { Text(stringResource(R.string.downloads_delete_confirm_text)) },
+            text = {
+                Text(
+                    stringResource(
+                        R.string.downloads_delete_confirm_bulk,
+                        DownloadStore.current(context).size.toString(),
+                        Formatter.formatFileSize(
+                            context,
+                            DownloadStore.current(context).sumOf { it.receivedBytes },
+                        ),
+                    ),
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     deleteRecords(context, DownloadStore.current(context))
@@ -1109,7 +1124,6 @@ private fun Modifier.pressable(onClick: () -> Unit): Modifier {
 private fun SelectionBar(
     count: Int,
     onPause: () -> Unit,
-    onCancel: () -> Unit,
     onDelete: () -> Unit,
     onClear: () -> Unit,
 ) {
@@ -1133,14 +1147,14 @@ private fun SelectionBar(
             IconButton(onClick = onPause) {
                 Icon(Icons.Rounded.Pause, contentDescription = stringResource(R.string.downloads_bulk_pause))
             }
-            IconButton(onClick = onCancel) {
-                Icon(Icons.Rounded.Cancel, contentDescription = stringResource(R.string.downloads_bulk_cancel))
-            }
+            // Only a delete can remove a file, and it asks first. The X here
+            // ends the selection; it used to cancel (and delete) every selected
+            // download, which is exactly the press that emptied his library.
             IconButton(onClick = onDelete) {
                 Icon(Icons.Rounded.Delete, contentDescription = stringResource(R.string.downloads_delete_file))
             }
             TextButton(onClick = onClear) {
-                Text(stringResource(R.string.cancel))
+                Text(stringResource(R.string.downloads_clear_selection))
             }
         }
     }
