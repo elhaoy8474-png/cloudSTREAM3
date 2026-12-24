@@ -129,11 +129,6 @@ fun DownloadsScreen(
     LaunchedEffect(Unit) {
         DownloadStore.entries.collect { updated -> updated?.let { downloads = it } }
     }
-    // Seven days, then gone. Nothing newer is removed on its own.
-    LaunchedEffect(trashVersion) {
-        DownloadLocations.purgeExpiredTrash(context)
-        trashEntries = DownloadLocations.trashEntries(context)
-    }
 
     var tab by remember { mutableStateOf(DownloadTab.ACTIVE) }
     var selected by remember { mutableStateOf(setOf<String>()) }
@@ -144,7 +139,11 @@ fun DownloadsScreen(
     var showTrash by remember { mutableStateOf(false) }
     var trashEntries by remember { mutableStateOf(DownloadLocations.trashEntries(context)) }
     var trashVersion by remember { mutableStateOf(0) }
-
+    // Seven days, then gone. Nothing newer is removed on its own.
+    LaunchedEffect(trashVersion) {
+        DownloadLocations.purgeExpiredTrash(context)
+        trashEntries = DownloadLocations.trashEntries(context)
+    }
     val active = remember(downloads) { filterDownloads(downloads, DownloadTab.ACTIVE) }
     val completed = remember(downloads) { filterDownloads(downloads, DownloadTab.COMPLETED) }
     val shown = if (tab == DownloadTab.ACTIVE) active else completed

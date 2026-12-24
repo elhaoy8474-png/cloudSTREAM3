@@ -675,7 +675,7 @@ object DownloadLocations {
      * nothing moved. The source file is only ever removed after the copy is
      * verified: a failed move leaves the original exactly where it was.
      */
-    fun moveToTrash(context: Context, download: Download, recordJson: String?): TrashEntry? {
+    fun moveToTrash(context: Context, download: DownloadStore.Download, recordJson: String?): TrashEntry? {
         val fileUri = download.fileUri ?: return null
         if (!exists(context, fileUri)) return null
         val folder = trashFolder(context) ?: return null
