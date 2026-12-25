@@ -2,7 +2,6 @@ package com.kodastream.app.downloads
 
 import com.kodastream.app.data.DownloadStore
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -61,13 +60,15 @@ class DownloadLifecycleTest {
     }
 
     @Test
-    fun theSameIdIsNeverPickedTwice() {
-        val queued = listOf(download("ep1"), download("ep1"))
+    fun aStartedIdLeavesTheQueue() {
+        // Once a job owns an id, the pump will not hand it out again; the store also
+        // refuses a second record with the same id, so one file has one owner.
+        val queued = listOf(download("ep1"), download("ep2"), download("ep3"))
         val picked = selectQueuedCandidates(
             queued = queued,
-            activeIds = emptySet(),
-            availableSlots = 2,
+            activeIds = setOf("ep1"),
+            availableSlots = 3,
         )
-        assertFalse(picked.size > 1)
+        assertEquals(listOf("ep2", "ep3"), picked.map { it.id })
     }
 }

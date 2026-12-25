@@ -2447,7 +2447,8 @@ internal fun isTimeoutError(t: Throwable): Boolean {
         cause = cause.cause
         depth++
     }
-    return t.message?.lowercase()?.contains("timeout") == true
+    val text = t.message?.lowercase().orEmpty()
+    return text.contains("timeout") || text.contains("timed out")
 }
 
 /** The bytes could not be written where they belong. Retrying the same place will not help. */
