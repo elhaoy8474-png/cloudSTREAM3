@@ -13,6 +13,13 @@ class DownloadProtocolValidationTest {
     }
 
     @Test
+    fun acceptsUnknownTotalForProtocolRangesThatDoNotNeedFileSize() {
+        val parsed = parseContentRange("bytes 10-19/*")
+        assertEquals(ContentRange(10L, 19L, null), parsed)
+        assertTrue(isExpectedContentRange(parsed, 10L, 19L))
+    }
+
+    @Test
     fun rejectsMalformedOrUnsatisfiedContentRanges() {
         assertNull(parseContentRange(null))
         assertNull(parseContentRange("bytes */1000"))
