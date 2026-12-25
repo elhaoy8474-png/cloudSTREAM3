@@ -81,7 +81,7 @@ object Engine {
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
-            providerName?.let { ProviderHealthMonitor.recordFailure(it, readableMessage(t)) }
+            providerName?.let { ProviderHealthMonitor.recordFailure(it, t.readableMessage()) }
             logError(t)
             Result.failure(t)
         }
