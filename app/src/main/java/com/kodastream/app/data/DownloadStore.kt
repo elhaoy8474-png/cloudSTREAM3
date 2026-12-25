@@ -45,6 +45,12 @@ object DownloadStore {
     const val FAILURE_SPACE = "space"
     const val FAILURE_SERVER = "server"
     const val FAILURE_OTHER = "other"
+    /** The connection was there but the server stopped answering in time. Retried. */
+    const val FAILURE_TIMEOUT = "timeout"
+    /** Writing to the file failed: no space, no permission, a dead URI. Not retried. */
+    const val FAILURE_STORAGE = "storage"
+    /** The user stopped it. Never shown as a failure and never retried on its own. */
+    const val FAILURE_CANCELLED = "cancelled"
 
     data class Download(
         /** idOf(): provider|details url|season|episode - matches the watched-store granularity. */
@@ -83,6 +89,12 @@ object DownloadStore {
         val totalBytes: Long = 0,
         /** Where an interrupted HLS download continues from. */
         val hlsSegment: Int = 0,
+        /**
+         * The identity of the playlist that index was measured in. A segment number
+         * means nothing in a different playlist, so a changed one restarts the file
+         * instead of splicing two streams at a boundary that does not exist.
+         */
+        val hlsPlaylistKey: String = "",
         val hlsTotal: Int = 0,
         val hlsInitWritten: Boolean = false,
         /**
@@ -317,7 +329,34 @@ object DownloadStore {
         appContext = context.applicationContext
         debouncer.cancel()
         _entries.value = next
-        scope.launch { context.setKey(STORE_KEY, next) }
+        val ticket = writes.ticket()
+        scope.launch { writes.write(ticket) { context.setKey(STORE_KEY, next) } }
+    }
+
+    /** Serialises the writes so the newest list is the one that lands on disk. */
+    private val writes = SnapshotWriter()
+}
+
+/**
+ * Writes snapshots one at a time and drops a write that a newer one has already
+ * overtaken. Without this, two coroutines could finish out of order and an older
+ * download list (say, PAUSED) could land after a newer one (DOWNLOADING), which the
+ * app then reloaded as the truth.
+ */
+internal class SnapshotWriter {
+    private val gate = Any()
+    private var issued = 0L
+    private var written = 0L
+
+    /** A ticket in submission order. Take it before launching the write. */
+    fun ticket(): Long = synchronized(gate) { ++issued }
+
+    fun write(ticket: Long, write: () -> Unit) {
+        synchronized(gate) {
+            if (ticket < written) return
+            written = ticket
+            write()
+        }
     }
 }
 

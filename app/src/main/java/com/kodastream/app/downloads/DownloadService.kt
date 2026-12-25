@@ -183,6 +183,13 @@ class DownloadService : Service() {
      * same overloaded server forever. Cleared as soon as the file moves.
      */
     private val overloadStrikes = HashMap<String, Int>()
+    /**
+     * The OkHttp clients each download has open. Cancelling the coroutine does not
+     * close the socket: the transfer is a blocking execute(), so the old connection
+     * kept reading for up to the read timeout and could still write into the file
+     * after the app believed the download had stopped. Pause closes these instead.
+     */
+    private val downloadClients = HashMap<String, MutableList<OkHttpClient>>()
     private lateinit var notifications: NotificationManager
     private var lastNotificationAt = 0L
     private var lastNotificationSignature: String? = null
@@ -297,6 +304,24 @@ class DownloadService : Service() {
                 readTimeout(Duration.ofSeconds(30))
             }
             .build()
+            .also { trackClient(record.id, it) }
+    }
+
+    /** Remembers a client so [cancelDownloadCalls] can reach its sockets. */
+    private fun trackClient(id: String, client: OkHttpClient) {
+        synchronized(active) {
+            val list = downloadClients.getOrPut(id) { mutableListOf() }
+            if (list.none { it === client }) list.add(client)
+        }
+    }
+
+    /**
+     * Closes every socket [id] has open right now. This is what makes pause and cancel
+     * mean something: coroutine cancellation alone leaves a blocking execute() running.
+     */
+    private fun cancelDownloadCalls(id: String) {
+        val clients = synchronized(active) { downloadClients.remove(id) } ?: return
+        clients.forEach { client -> runCatching { client.dispatcher.cancelAll() } }
     }
 
     /** Providers sometimes hand out header maps okhttp refuses; clean them. */
@@ -351,8 +376,12 @@ class DownloadService : Service() {
             ACTION_PAUSE -> {
                 if (id != null) {
                     DownloadStore.updateState(this, id, DownloadStore.STATE_PAUSED)
-                    val job = synchronized(active) { active.remove(id) }
-                    job?.cancel()
+                    // Close the socket, then the coroutine, and leave the job in `active`
+                    // until it has really stopped. Removing it here is what let a quick
+                    // pause-then-resume start a second writer on the same file while the
+                    // first connection was still alive.
+                    cancelDownloadCalls(id)
+                    synchronized(active) { active[id] }?.cancel()
                 }
                 requestPump()
             }
@@ -376,13 +405,20 @@ class DownloadService : Service() {
                     if (record != null && record.state == DownloadStore.STATE_DONE) {
                         Log.d(TAG, "cancel(): ignoring id=$id, the download is finished")
                     } else {
-                        val job = synchronized(active) { active.remove(id) }
+                        cancelDownloadCalls(id)
+                        val job = synchronized(active) { active[id] }
                         job?.cancel()
-                        record?.let { d ->
-                            DownloadLocations.delete(this, d.fileUri)
-                            DownloadLocations.delete(this, d.posterUri)
+                        // The file must not be unlinked while the old connection is
+                        // still writing into it, so the removal waits for the job.
+                        scope.launch {
+                            runCatching { job?.join() }
+                            record?.let { d ->
+                                DownloadLocations.delete(this@DownloadService, d.fileUri)
+                                DownloadLocations.delete(this@DownloadService, d.posterUri)
+                            }
+                            DownloadStore.remove(this@DownloadService, id)
+                            requestPump()
                         }
-                        DownloadStore.remove(this, id)
                     }
                 }
                 requestPump()
@@ -397,11 +433,8 @@ class DownloadService : Service() {
             }
 
             ACTION_PAUSE_ALL -> {
-                val jobs = synchronized(active) {
-                    val list = active.values.toList()
-                    active.clear()
-                    list
-                }
+                synchronized(active) { active.keys.toList() }.forEach { cancelDownloadCalls(it) }
+                val jobs = synchronized(active) { active.values.toList() }
                 jobs.forEach { it.cancel() }
                 DownloadStore.current(this)
                     .filter { it.state == DownloadStore.STATE_DOWNLOADING || it.state == DownloadStore.STATE_QUEUED }
@@ -410,20 +443,20 @@ class DownloadService : Service() {
             }
 
             ACTION_CANCEL_ALL -> {
-                val jobs = synchronized(active) {
-                    val list = active.values.toList()
-                    active.clear()
-                    list
-                }
+                synchronized(active) { active.keys.toList() }.forEach { cancelDownloadCalls(it) }
+                val jobs = synchronized(active) { active.values.toList() }
                 jobs.forEach { it.cancel() }
-                DownloadStore.current(this)
-                    .filter { it.state != DownloadStore.STATE_DONE }
-                    .forEach { d ->
-                        DownloadLocations.delete(this, d.fileUri)
-                        DownloadLocations.delete(this, d.posterUri)
-                        DownloadStore.remove(this, d.id)
+                val doomed = DownloadStore.current(this).filter { it.state != DownloadStore.STATE_DONE }
+                scope.launch {
+                    // Same rule as a single cancel: no unlinking under a live writer.
+                    jobs.forEach { runCatching { it.join() } }
+                    doomed.forEach { d ->
+                        DownloadLocations.delete(this@DownloadService, d.fileUri)
+                        DownloadLocations.delete(this@DownloadService, d.posterUri)
+                        DownloadStore.remove(this@DownloadService, d.id)
                     }
-                requestPump()
+                    requestPump()
+                }
             }
 
             // START and a sticky restart both fall through to the pump, which
@@ -518,7 +551,8 @@ class DownloadService : Service() {
                     it.id !in active && (
                         it.state == DownloadStore.STATE_DOWNLOADING ||
                             (it.state == DownloadStore.STATE_FAILED &&
-                                it.failureKind == DownloadStore.FAILURE_NETWORK)
+                                (it.failureKind == DownloadStore.FAILURE_NETWORK ||
+                                    it.failureKind == DownloadStore.FAILURE_TIMEOUT))
                         )
                 }
                 .forEach { DownloadStore.updateState(this, it.id, DownloadStore.STATE_QUEUED) }
@@ -542,6 +576,7 @@ class DownloadService : Service() {
             if (wifiOnly && !onWifi) {
                 if (active.isNotEmpty()) {
                     Log.d(TAG, "pump(): cancelling active downloads because Wi-Fi only is required and Wi-Fi is lost")
+                    active.keys.toList().forEach { cancelDownloadCalls(it) }
                     active.values.toList().forEach { it.cancel() }
                 }
                 releaseWakeLock()
@@ -569,6 +604,9 @@ class DownloadService : Service() {
                 )
 
                 for (download in toStart) {
+                    // Two jobs for one file is the corruption path. The candidate filter
+                    // already excludes active ids; this is the belt to its braces.
+                    if (download.id in active) continue
                     Log.d(TAG, "pump(): starting queued download id=${download.id}")
                     DownloadStore.update(this, download.id) {
                         it.copy(
@@ -585,22 +623,23 @@ class DownloadService : Service() {
                             Log.d(TAG, "Download cancelled for ${download.id}")
                             throw e
                         } catch (t: Throwable) {
-                            Log.e(TAG, "Download failed for ${download.id}: ${t.message}", t)
-                            val kind = if (isNetworkError(t)) {
-                                DownloadStore.FAILURE_NETWORK
-                            } else {
-                                DownloadStore.FAILURE_OTHER
+                            val kind = classifyFailure(t)
+                            Log.e(TAG, "Download failed for ${download.id}: kind=$kind, ${t.message}", t)
+                            // A stop the user asked for is not a failure: the record's own
+                            // state already says paused or gone, so leave it alone.
+                            if (kind != DownloadStore.FAILURE_CANCELLED) {
+                                DownloadStore.updateState(
+                                    this@DownloadService,
+                                    download.id,
+                                    DownloadStore.STATE_FAILED,
+                                    t.message,
+                                    kind,
+                                )
                             }
-                            DownloadStore.updateState(
-                                this@DownloadService,
-                                download.id,
-                                DownloadStore.STATE_FAILED,
-                                t.message,
-                                kind,
-                            )
                         } finally {
                             synchronized(active) {
                                 active.remove(download.id)
+                                downloadClients.remove(download.id)
                             }
                             requestPump()
                         }
@@ -888,6 +927,14 @@ class DownloadService : Service() {
                 parkForRetry(id, "overload")
                 return
             } catch (t: Throwable) {
+                // A pause, a cancel or a Wi-Fi stop closed the socket, which surfaces here
+                // as an IOException. That is not a network failure: parking it would undo
+                // what the user asked for, and the record's state already says so.
+                val stateNow = DownloadStore.find(this, id)?.state
+                if (stateNow != null && stateNow != DownloadStore.STATE_DOWNLOADING) {
+                    Log.d(TAG, "runDownload(): id=$id stopped while its call was open (state=$stateNow)")
+                    return
+                }
                 Log.w(TAG, "runDownload(): attempt $attempt failed for id=$id: ${t.message}")
                 if (AppPrefs.downloadWifiOnly(this) && !isOnWifi()) {
                     Log.d(TAG, "runDownload(): Wi-Fi lost for id=$id, re-queuing")
@@ -989,6 +1036,21 @@ class DownloadService : Service() {
     }
 
     private class NotEnoughSpaceException : IOException("Not enough free space")
+
+    /**
+     * Which of the five things went wrong. The queue retries only what can come back on
+     * its own: a network drop, a timeout, a busy server. Storage and a stop are not.
+     */
+    private fun classifyFailure(t: Throwable): String = when {
+        t is ServerOverloadException -> DownloadStore.FAILURE_SERVER
+        t is NotEnoughSpaceException -> DownloadStore.FAILURE_SPACE
+        t is TargetFileException -> DownloadStore.FAILURE_STORAGE
+        isCancelledError(t) -> DownloadStore.FAILURE_CANCELLED
+        isStorageError(t) -> DownloadStore.FAILURE_STORAGE
+        isTimeoutError(t) -> DownloadStore.FAILURE_TIMEOUT
+        isNetworkError(t) -> DownloadStore.FAILURE_NETWORK
+        else -> DownloadStore.FAILURE_OTHER
+    }
 
     internal class ServerOverloadException(val code: Int) : IOException("Server overloaded (HTTP $code)")
 
@@ -1212,7 +1274,7 @@ class DownloadService : Service() {
             if (shouldSegmentDirect(probe.supported, probe.total, connections) &&
                 (startOffset == 0L || resumingPieces)
             ) {
-                val pool = segmentClient(client, connections)
+                val pool = segmentClient(client, connections).also { trackClient(id, it) }
                 val finished = try {
                     downloadDirectSegmented(
                         id = id,
@@ -1393,7 +1455,13 @@ class DownloadService : Service() {
         val free = DownloadLocations.freeBytes(this)
         if (DownloadLocations.shouldBlockForSpace(free, 50L * 1024 * 1024)) throw NotEnoughSpaceException()
 
-        DownloadStore.update(this, id) { d -> d.copy(fileUri = uri, hlsTotal = segments.size) }
+        // The playlist is the resume identity. A segment number only means something
+        // inside the playlist it was counted in.
+        val playlistKey = hlsPlaylistKey(mediaSequence, segments.map { it.url })
+        val samePlaylist = record.hlsPlaylistKey.isBlank() || record.hlsPlaylistKey == playlistKey
+        DownloadStore.update(this, id) { d ->
+            d.copy(fileUri = uri, hlsTotal = segments.size, hlsPlaylistKey = playlistKey)
+        }
 
         // The playlist states how long the stream runs and how fast it is
         // encoded, so the size is known before the first segment arrives
@@ -1415,12 +1483,19 @@ class DownloadService : Service() {
         // a second time. The saved offset is the file length that belongs to the
         // index, so a resume cuts everything past it and fetches that segment
         // again instead of duplicating it.
-        val plan = if (resume) {
+        val plan = if (resume && samePlaylist) {
             planHlsResume(
                 committedSegment = record.hlsSegment,
                 committedOffset = record.hlsSegmentOffset,
                 actualLength = DownloadLocations.fileLength(this, uri),
             )
+        } else if (resume) {
+            // The provider handed back a different playlist: the saved segment is not the
+            // same piece of video any more. Start the file again rather than splice two
+            // streams, and say so instead of pretending nothing happened.
+            Log.w(TAG, "downloadHls(): playlist changed for id=$id, starting the file again")
+            DownloadStore.update(this, id) { d -> d.copy(restartedFromZero = true) }
+            HlsResumePlan(startIndex = 0, truncateTo = 0L, rewriteInit = true)
         } else {
             HlsResumePlan(startIndex = 0, truncateTo = 0L, rewriteInit = false)
         }
@@ -1452,7 +1527,11 @@ class DownloadService : Service() {
         tempDir.deleteRecursively()
         val keyCache = HashMap<String, ByteArray>()
         val client = clientFor(record)
-        val segmentPool = if (concurrency > 1) segmentClient(client, concurrency) else null
+        val segmentPool = if (concurrency > 1) {
+            segmentClient(client, concurrency).also { trackClient(id, it) }
+        } else {
+            null
+        }
         val service = this
 
         // The resume point is written on a clock, not on every segment. One
@@ -2353,6 +2432,46 @@ internal object HostBreaker {
  * worth waiting out rather than spending the attempt budget on, and they are the
  * ones that must never leave a download marked failed.
  */
+/** A call the app closed on purpose: OkHttp reports it as a plain IOException. */
+internal fun isCancelledError(t: Throwable): Boolean {
+    val text = t.message?.lowercase().orEmpty()
+    return text.contains("canceled") || text.contains("cancelled")
+}
+
+/** The server was reachable but stopped answering in time. */
+internal fun isTimeoutError(t: Throwable): Boolean {
+    var cause: Throwable? = t
+    var depth = 0
+    while (cause != null && depth < 5) {
+        if (cause is java.net.SocketTimeoutException) return true
+        cause = cause.cause
+        depth++
+    }
+    return t.message?.lowercase()?.contains("timeout") == true
+}
+
+/** The bytes could not be written where they belong. Retrying the same place will not help. */
+internal fun isStorageError(t: Throwable): Boolean {
+    var cause: Throwable? = t
+    var depth = 0
+    while (cause != null && depth < 5) {
+        if (cause is java.io.FileNotFoundException) return true
+        val text = cause.message?.lowercase().orEmpty()
+        if (text.contains("no space left") ||
+            text.contains("enospc") ||
+            text.contains("read-only file system") ||
+            text.contains("permission denied") ||
+            text.contains("failed to write") ||
+            text.contains("is a directory")
+        ) {
+            return true
+        }
+        cause = cause.cause
+        depth++
+    }
+    return false
+}
+
 internal fun isNetworkError(t: Throwable): Boolean {
     var cause: Throwable? = t
     var depth = 0
@@ -2831,6 +2950,17 @@ internal fun isServerOverload(code: Int): Boolean = code == 502 || code == 503 |
  * Pure helper for exponential backoff delay (in seconds) based on overload retry attempt.
  * Retry 1: 5s, Retry 2: 10s, Retry 3: 20s.
  */
+/**
+ * A stable identity for a media playlist: its media sequence, its length and the first
+ * and last segment. A resume point measured in one playlist cannot be applied to
+ * another, so the two keys are compared before any segment index is trusted.
+ */
+internal fun hlsPlaylistKey(mediaSequence: Long, segmentUrls: List<String>): String {
+    if (segmentUrls.isEmpty()) return ""
+    return "$mediaSequence|${segmentUrls.size}|" +
+        "${segmentUrls.first().hashCode()}|${segmentUrls.last().hashCode()}"
+}
+
 internal fun serverOverloadBackoffDelaySeconds(attempt: Int): Int = when (attempt) {
     1 -> 5
     2 -> 10
