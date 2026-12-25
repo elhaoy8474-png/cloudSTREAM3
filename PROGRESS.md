@@ -16,17 +16,25 @@ Main branch: untouched.
 - [x] Extracted pure HTTP/HLS protocol validation into `DownloadProtocol.kt` so the rules are independently testable.
 - [x] CI now runs for `fix/**` branches and includes debug assemble, unit tests, lint, library JVM tests, Mihon compatibility tests, and release APK assembly.
 
+## Regression tests added
+
+- [x] HLS media and map byte-range parsing: explicit offsets, implicit offsets, resource-specific offsets, malformed/overflow values, attribute order.
+- [x] HLS ranged segment transfer: asserts exact `Range` request and rejects a mismatched `Content-Range` using MockWebServer.
+- [x] Provider health states: healthy latency tracking, repeated-failure unavailable state, recovery on success, degraded rolling outcomes, and unknown providers.
+- [x] Existing HTTP range and HLS playlist fingerprint tests remain in place.
+
 ## Verification
 
-- [ ] GitHub Actions full workflow — pending for this branch.
+- [ ] GitHub Actions full workflow — pending for the latest commit on this branch.
 - [ ] APK artifact — pending successful CI.
 - [ ] Device/emulator smoke test — needs device testing.
 
 ## Remaining / explicitly not claimed
 
-- [ ] HLS `EXT-X-BYTERANGE` support was not changed in this pass; playlists that depend on byte ranges still need dedicated parser/downloader handling and tests.
-- [ ] `DownloadService.kt` decomposition into smaller collaborators was deferred to avoid a broad structural refactor in the same reliability patch.
-- [ ] Provider health monitoring and player recovery are follow-on scope, not part of the download stability fixes in this branch.
+- [x] HLS `EXT-X-BYTERANGE` now parses explicit and implicit offsets per resolved resource; `EXT-X-MAP:BYTERANGE` is parsed too. Media and init-map requests send `Range`, require HTTP 206 with a matching `Content-Range`, and verify the actual body length before appending.
+- [x] Extracted HLS playlist parsing (`DownloadHlsPlaylist.kt`), HLS segment transfer/decryption (`HlsSegmentFetcher.kt`), HTTP/HLS resume protocol rules (`DownloadProtocol.kt`), and per-download blocking-call tracking (`DownloadCalls.kt`) from the service. The service remains the queue/lifecycle/storage/notification orchestrator; direct-transfer and notification extraction are intentionally not mixed into this protocol refactor.
+- [x] Added process-local provider health tracking for successful calls, failures, consecutive failures, recent failure ratio, and latency. Engine home/search/load calls feed it; the source picker shows Healthy / Slow or failing / Temporarily unavailable. No provider URLs, queries, headers, or user data are sent or persisted.
+- [ ] Player recovery remains follow-on scope; it was not in the three remaining items requested in this continuation.
 - [ ] No device is attached to this workflow; runtime verification on a physical phone remains required.
 
 ## Safety
