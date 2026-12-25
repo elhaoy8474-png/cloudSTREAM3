@@ -33,7 +33,7 @@ internal data class ContentRange(val start: Long, val end: Long, val total: Long
 
 internal fun parseContentRange(header: String?): ContentRange? {
     if (header.isNullOrBlank()) return null
-    val match = Regex("^bytes\\s+(\\d+)-(\\d+)/(\\d+)$", RegexOption.IGNORE_CASE)
+    val match = Regex("^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$", RegexOption.IGNORE_CASE)
         .matchEntire(header.trim()) ?: return null
     val start = match.groupValues[1].toLongOrNull() ?: return null
     val end = match.groupValues[2].toLongOrNull() ?: return null
