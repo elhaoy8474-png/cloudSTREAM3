@@ -962,6 +962,26 @@ private fun SeriesCard(
                         )
                     }
                 }
+                if (!selecting) {
+                    // The card's own state icon: stop the series while it moves, start
+                    // it while it waits. Tapping it never opens the card, and it never
+                    // deletes anything.
+                    when (primaryGroupAction(group.items)) {
+                        DownloadAction.PAUSE -> RoundIcon(
+                            Icons.Rounded.Pause,
+                            stringResource(R.string.cd_download_pause),
+                            tint = accent,
+                        ) { onPauseAll() }
+
+                        DownloadAction.RESUME -> RoundIcon(
+                            Icons.Rounded.Download,
+                            stringResource(R.string.cd_download_resume),
+                            tint = accent,
+                        ) { onResumeAll() }
+
+                        else -> Unit
+                    }
+                }
                 RemoteImage(
                     url = group.posterUrl,
                     headers = group.posterHeaders,
@@ -1235,14 +1255,29 @@ private fun EpisodeRow(
                             onPlay()
                         }
                     }
-                    // A failed episode carries its retry on the row itself: digging
-                    // into the sheet to find it was a step too many.
-                    if (download.state == DownloadStore.STATE_FAILED) {
-                        RoundIcon(
+                    // One state icon that says what this row needs next: stop it while
+                    // it runs, start it when it waits, retry it when it failed. The
+                    // sheet still holds the destructive cancel.
+                    when (primaryRowAction(download.state)) {
+                        DownloadAction.PAUSE -> RoundIcon(
+                            Icons.Rounded.Pause,
+                            stringResource(R.string.cd_download_pause),
+                            tint = MaterialTheme.colorScheme.secondary,
+                        ) { onAction(DownloadAction.PAUSE) }
+
+                        DownloadAction.RESUME -> RoundIcon(
+                            Icons.Rounded.Download,
+                            stringResource(R.string.cd_download_resume),
+                            tint = MaterialTheme.colorScheme.secondary,
+                        ) { onAction(DownloadAction.RESUME) }
+
+                        DownloadAction.RETRY -> RoundIcon(
                             Icons.Rounded.Refresh,
                             stringResource(R.string.cd_download_retry),
-                            tint = MaterialTheme.colorScheme.secondary,
+                            tint = MaterialTheme.colorScheme.error,
                         ) { onAction(DownloadAction.RETRY) }
+
+                        else -> Unit
                     }
                     RoundIcon(Icons.Rounded.MoreVert, stringResource(R.string.downloads_episode_actions)) {
                         onOpenActions()

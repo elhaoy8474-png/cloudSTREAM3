@@ -11,6 +11,33 @@ internal enum class DownloadTab { ACTIVE, COMPLETED }
 internal enum class DownloadAction { PAUSE, RESUME, RETRY, CANCEL }
 
 /**
+ * The one action an episode's own state calls for, shown as the row's single icon.
+ * A finished file has no state action (it gets the play button instead), and a
+ * cancel stays in the sheet because it is destructive and has to confirm.
+ */
+internal fun primaryRowAction(state: String): DownloadAction? = when (state) {
+    DownloadStore.STATE_DOWNLOADING -> DownloadAction.PAUSE
+    // Not started yet: the icon is a download arrow and the tap starts it now.
+    DownloadStore.STATE_QUEUED -> DownloadAction.RESUME
+    DownloadStore.STATE_PAUSED -> DownloadAction.RESUME
+    DownloadStore.STATE_FAILED -> DownloadAction.RETRY
+    else -> null
+}
+
+/**
+ * The same idea for a whole series card: if anything in it is moving, the card's
+ * action is to stop them; otherwise it starts whatever is waiting.
+ */
+internal fun primaryGroupAction(items: List<DownloadStore.Download>): DownloadAction? = when {
+    items.isEmpty() -> null
+    items.any { it.state == DownloadStore.STATE_DOWNLOADING } -> DownloadAction.PAUSE
+    items.any { it.state == DownloadStore.STATE_QUEUED } -> DownloadAction.RESUME
+    items.any { it.state == DownloadStore.STATE_PAUSED } -> DownloadAction.RESUME
+    items.any { it.state == DownloadStore.STATE_FAILED } -> DownloadAction.RESUME
+    else -> null
+}
+
+/**
  * One card on the screen: a series' episodes under one title, or a single
  * movie on its own.
  */
