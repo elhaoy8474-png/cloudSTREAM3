@@ -48,6 +48,7 @@ object ProviderHealthMonitor {
     }
 
     private val providers = ConcurrentHashMap<String, MutableHealth>()
+    private val snapshotGate = Any()
     private val _snapshots = MutableStateFlow<Map<String, ProviderHealthSnapshot>>(emptyMap())
     val snapshots: StateFlow<Map<String, ProviderHealthSnapshot>> = _snapshots.asStateFlow()
 
@@ -112,12 +113,14 @@ object ProviderHealthMonitor {
 
     fun reset() {
         providers.clear()
-        _snapshots.value = emptyMap()
+        synchronized(snapshotGate) { _snapshots.value = emptyMap() }
     }
 
     private fun publish(providerName: String) {
         val snapshot = health(providerName) ?: return
-        _snapshots.value = _snapshots.value.toMutableMap().apply { put(providerName, snapshot) }
+        synchronized(snapshotGate) {
+            _snapshots.value = _snapshots.value.toMutableMap().apply { put(providerName, snapshot) }
+        }
     }
 
     private fun addOutcome(state: MutableHealth, success: Boolean) {
