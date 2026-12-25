@@ -47,6 +47,22 @@ class HlsByteRangeTest {
     }
 
     @Test
+    fun aFullResourceSegmentResetsTheImplicitRangeOffset() {
+        val playlist = """
+            #EXTM3U
+            #EXT-X-BYTERANGE:10@0
+            shared.ts
+            full.ts
+            #EXT-X-BYTERANGE:5
+            shared.ts
+        """.trimIndent()
+
+        assertThrows(IllegalArgumentException::class.java) {
+            parseHlsByteRangePlaylist(playlist, "https://cdn.example/list.m3u8")
+        }
+    }
+
+    @Test
     fun rejectsImplicitOffsetWithoutPriorRangeForThatResource() {
         val playlist = """
             #EXTM3U
