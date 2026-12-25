@@ -94,6 +94,20 @@ class HlsByteRangeTest {
     }
 
     @Test
+    fun mapRangeDoesNotImplicitlySetTheFirstMediaSegmentOffset() {
+        val playlist = """
+            #EXTM3U
+            #EXT-X-MAP:URI="shared.mp4",BYTERANGE="720@0"
+            #EXT-X-BYTERANGE:500
+            shared.mp4
+        """.trimIndent()
+
+        assertThrows(IllegalArgumentException::class.java) {
+            parseHlsByteRangePlaylist(playlist, "https://cdn.example/media/list.m3u8")
+        }
+    }
+
+    @Test
     fun supportsMapByteRangeWithAttributesInEitherOrder() {
         val first = parseHlsByteRangePlaylist(
             """#EXT-X-MAP:BYTERANGE="64@128",URI="init.mp4"""",
