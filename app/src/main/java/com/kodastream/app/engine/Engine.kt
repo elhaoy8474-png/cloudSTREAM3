@@ -61,18 +61,37 @@ object Engine {
     fun homeProviders(): List<MainAPI> = providers().filter { it.hasMainPage }
 
     /** A [Result] for a call into extension code. Cancellation still cancels. */
-    suspend fun <T> guarded(timeoutMs: Long?, block: suspend () -> T): Result<T> {
+    suspend fun <T> guarded(
+        timeoutMs: Long?,
+        providerName: String? = null,
+        block: suspend () -> T,
+    ): Result<T> {
+        val startedAt = System.nanoTime()
         return try {
-            Result.success(withContext(Dispatchers.IO) { withTimeout(timeoutMs ?: DEFAULT_TIMEOUT_MS) { block() } })
+            val value = withContext(Dispatchers.IO) {
+                withTimeout(timeoutMs ?: DEFAULT_TIMEOUT_MS) { block() }
+            }
+            providerName?.let {
+                ProviderHealthMonitor.recordSuccess(it, (System.nanoTime() - startedAt) / 1_000_000L)
+            }
+            Result.success(value)
         } catch (e: TimeoutCancellationException) {
+            providerName?.let { ProviderHealthMonitor.recordFailure(it, "Timed out") }
             Result.failure(e)
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
+            providerName?.let { ProviderHealthMonitor.recordFailure(it, readableMessage(t)) }
             logError(t)
             Result.failure(t)
         }
     }
+
+    /** Current in-process health for a provider, or null before its first call. */
+    fun providerHealth(name: String): ProviderHealthSnapshot? = ProviderHealthMonitor.health(name)
+
+    /** Health snapshots for providers that have actually been called this process. */
+    fun providerHealthSnapshots(): List<ProviderHealthSnapshot> = ProviderHealthMonitor.all()
 
     /**
      * Fills in the owning provider on results that do not declare one, and drops results
@@ -82,7 +101,7 @@ object Engine {
         stampResults(api.name, items)
 
     suspend fun mainPage(api: MainAPI, page: MainPageData, pageNumber: Int = 1): Result<MainPageResult> =
-        guarded(api.getMainPageTimeoutMs) {
+        guarded(api.getMainPageTimeoutMs, api.name) {
             val request = MainPageRequest(page.name, page.data, page.horizontalImages)
             val response = api.getMainPage(pageNumber, request)
             // Home rows are HomePageList buckets, each holding its own items.
@@ -93,13 +112,13 @@ object Engine {
         }
 
     suspend fun search(api: MainAPI, query: String, page: Int = 1): Result<SearchResult> =
-        guarded(api.searchTimeoutMs) {
+        guarded(api.searchTimeoutMs, api.name) {
             val response = api.search(query, page)
             SearchResult(stampSource(api, response?.items.orEmpty()), response?.hasNext == true)
         }
 
     suspend fun load(api: MainAPI, url: String): Result<LoadResponse> =
-        guarded(api.loadTimeoutMs) {
+        guarded(api.loadTimeoutMs, api.name) {
             val response = api.load(url)
                 ?: throw IllegalStateException("The provider returned nothing for this page")
             response.apiName = sourceNameFor(response.apiName, api.name)
