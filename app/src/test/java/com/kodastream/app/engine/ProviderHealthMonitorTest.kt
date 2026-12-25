@@ -33,8 +33,12 @@ class ProviderHealthMonitorTest {
     @Test
     fun mixedRecentOutcomesMarkProviderDegraded() {
         ProviderHealthMonitor.reset()
-        repeat(3) { ProviderHealthMonitor.recordSuccess("Beta", 100L, nowMs = it.toLong()) }
-        repeat(3) { ProviderHealthMonitor.recordFailure("Beta", "HTTP 503", nowMs = 10L + it) }
+        ProviderHealthMonitor.recordSuccess("Beta", 100L, nowMs = 1L)
+        ProviderHealthMonitor.recordFailure("Beta", "HTTP 503", nowMs = 2L)
+        ProviderHealthMonitor.recordSuccess("Beta", 100L, nowMs = 3L)
+        ProviderHealthMonitor.recordFailure("Beta", "HTTP 503", nowMs = 4L)
+        ProviderHealthMonitor.recordSuccess("Beta", 100L, nowMs = 5L)
+        ProviderHealthMonitor.recordFailure("Beta", "HTTP 503", nowMs = 6L)
 
         assertEquals(ProviderHealthState.DEGRADED, ProviderHealthMonitor.health("Beta")?.state)
     }
