@@ -246,7 +246,15 @@ object DownloadStore {
     fun enqueue(context: Context, download: Download): Boolean {
         synchronized(this) {
             if (current(context).any { it.id == download.id }) return false
-            publish(context, (listOf(download) + current(context)).take(MAX_ENTRIES))
+            // The provider minted this link a moment ago, when he tapped download. Without
+            // the stamp the service treated it as ancient, asked the provider for a fresh
+            // one before the first byte, and sat at 0 bytes while that call ran.
+            val stamped = if (download.linkRefreshedAt == 0L) {
+                download.copy(linkRefreshedAt = System.currentTimeMillis())
+            } else {
+                download
+            }
+            publish(context, (listOf(stamped) + current(context)).take(MAX_ENTRIES))
             return true
         }
     }
@@ -290,6 +298,9 @@ object DownloadStore {
             val next = current(context).map { entry ->
                 if (entry.id == id) {
                     entry.copy(
+                        // Bytes moved, so the download is alive. The stall rules measure
+                        // from here; without this they measured the download's age.
+                        lastProgressAt = System.currentTimeMillis(),
                         receivedBytes = bytes,
                         totalBytes = if (total > 0L) total else entry.totalBytes,
                         hlsSegment = hlsSegment ?: entry.hlsSegment,

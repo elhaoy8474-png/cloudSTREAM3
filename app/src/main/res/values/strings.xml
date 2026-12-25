@@ -399,6 +399,7 @@
     <string name="download_received">%1$s received</string>
     <string name="download_link_expired">Link expired, add it again</string>
     <string name="download_link_expired_retry">Link expired, tap retry to renew</string>
+    <string name="download_error_network">Lost the connection to the source. Tap retry to try again.</string>
     <string name="download_error_stalled">Download is not progressing, try again</string>
     <string name="download_error_no_audio">This source has no video with sound. Pick another source.</string>
     <string name="download_error_no_folder">Cannot reach the downloads folder. Pick it again in Settings.</string>

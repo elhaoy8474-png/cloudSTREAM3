@@ -138,6 +138,8 @@ class DownloadService : Service() {
         private const val STALL_DEADLINE_MS = 5L * 60L * 1_000L
         /** How many times a stuck download is pulled back into the queue before it fails. */
         private const val STALL_STRIKES_LIMIT = 3
+        /** Consecutive network failures before a download stops retrying by itself. */
+        private const val NETWORK_STRIKES_LIMIT = 10
         /** Wall-clock bound on one provider or storage call. */
         private const val EXTERNAL_CALL_DEADLINE_MS = 45_000L
 
@@ -205,6 +207,8 @@ class DownloadService : Service() {
     private val downloadCalls = DownloadCalls()
     /** How many times the watchdog has pulled a stuck download back into the queue. */
     private val stallStrikes = HashMap<String, Int>()
+    /** Consecutive network failures per download, kept across parks. */
+    private val networkStrikes = HashMap<String, Int>()
     private lateinit var notifications: NotificationManager
     private var lastNotificationAt = 0L
     private var lastNotificationSignature: String? = null
@@ -580,20 +584,19 @@ class DownloadService : Service() {
             }
 
             ACTION_CANCEL_ALL -> {
+                // This used to delete every unfinished download. Nothing offers it any
+                // more - the notification's button is gone - but a notification that is
+                // still on screen from an older build can fire it, and one tap must never
+                // destroy files. It now stops the queue the way Pause all does; deleting
+                // lives in the app, where it asks first.
+                Log.w(TAG, "ACTION_CANCEL_ALL: refusing to delete from an intent, stopping the queue instead")
                 synchronized(active) { active.keys.toList() }.forEach { cancelDownloadCalls(it) }
                 val jobs = synchronized(active) { active.values.toList() }
                 jobs.forEach { it.cancel() }
-                val doomed = DownloadStore.current(this).filter { it.state != DownloadStore.STATE_DONE }
-                scope.launch {
-                    // Same rule as a single cancel: no unlinking under a live writer.
-                    jobs.forEach { runCatching { it.join() } }
-                    doomed.forEach { d ->
-                        DownloadLocations.delete(this@DownloadService, d.fileUri)
-                        DownloadLocations.delete(this@DownloadService, d.posterUri)
-                        DownloadStore.remove(this@DownloadService, d.id)
-                    }
-                    requestPump()
-                }
+                DownloadStore.current(this)
+                    .filter { it.state == DownloadStore.STATE_DOWNLOADING || it.state == DownloadStore.STATE_QUEUED }
+                    .forEach { DownloadStore.updateState(this, it.id, DownloadStore.STATE_PAUSED) }
+                requestPump()
             }
 
             // START and a sticky restart both fall through to the pump, which
@@ -914,15 +917,32 @@ class DownloadService : Service() {
                 if (latest.posterUrl != null && DownloadStore.find(this, id)?.posterUri == null) {
                     downloadPoster(id)
                 }
-                Log.d(TAG, "runDownload(): completed successfully id=$id")
+                // Finished means the file on disk is the whole file, not that the
+                // downloader ran out of work. A short file must never be called done.
+                val finished = DownloadStore.find(this, id)
+                val onDisk = finished?.fileUri?.let { DownloadLocations.fileLength(this, it) } ?: 0L
+                val expected = finished?.totalBytes ?: 0L
+                val estimated = finished?.totalBytesApproximate ?: false
+                if (!estimated && expected > 0L && onDisk > 0L && onDisk < expected) {
+                    Log.w(
+                        TAG,
+                        "runDownload(): id=$id ended short: $onDisk of $expected bytes on disk, " +
+                            "not marking it done",
+                    )
+                    parkForRetry(id, "short")
+                    return
+                }
+                Log.d(TAG, "runDownload(): completed successfully id=$id ($onDisk bytes on disk)")
                 // The estimate that filled the bar while downloading is not
                 // the size on disk: once the file is finished, the bytes that
                 // were written are the only honest number to show.
                 DownloadStore.update(this, id) { d ->
                     d.copy(
-                        totalBytes = d.receivedBytes,
+                        totalBytes = if (onDisk > 0L) onDisk else d.receivedBytes,
+                        receivedBytes = if (onDisk > 0L) onDisk else d.receivedBytes,
                         totalBytesApproximate = false,
                         restartedFromZero = false,
+                        stage = "done",
                     )
                 }
                 DownloadStore.updateState(this, id, DownloadStore.STATE_DONE)
@@ -1126,7 +1146,27 @@ class DownloadService : Service() {
                         updateNotification()
                         return
                     }
-                    Log.d(TAG, "runDownload(): no usable network for id=$id, parking until it returns")
+                    // The attempt counter is a local of this run, so a park restarted it
+                    // and a download that could never succeed parked and retried for ever.
+                    // This one lives with the service and only a byte on disk resets it.
+                    val strikes = synchronized(active) {
+                        val count = (networkStrikes[id] ?: 0) + 1
+                        networkStrikes[id] = count
+                        count
+                    }
+                    if (strikes >= NETWORK_STRIKES_LIMIT) {
+                        Log.e(TAG, "runDownload(): id=$id failed $strikes times in a row, giving up")
+                        DownloadStore.updateState(
+                            this,
+                            id,
+                            DownloadStore.STATE_FAILED,
+                            getString(R.string.download_error_network),
+                            DownloadStore.FAILURE_NETWORK,
+                        )
+                        updateNotification()
+                        return
+                    }
+                    Log.d(TAG, "runDownload(): no usable network for id=$id, parking until it returns (strike $strikes)")
                     parkForRetry(id, "network")
                     return
                 }
@@ -1274,6 +1314,7 @@ class DownloadService : Service() {
         synchronized(active) {
             overloadStrikes.remove(id)
             stallStrikes.remove(id)
+            networkStrikes.remove(id)
         }
     }
 
@@ -1416,7 +1457,10 @@ class DownloadService : Service() {
         var startOffset = if (resume) DownloadLocations.fileLength(this, uri) else 0L
 
         val client = clientFor(record)
-        val connections = directConcurrency(AppPrefs.downloadSegmentConcurrency(this))
+        val connections = effectiveConnections(
+            configured = directConcurrency(AppPrefs.downloadSegmentConcurrency(this)),
+            runningDownloads = synchronized(active) { active.size },
+        )
         if (connections > 1) {
             // One small range request decides whether this server can serve the
             // file in parallel pieces at all.
@@ -1517,6 +1561,11 @@ class DownloadService : Service() {
             var rate = 0L
             try {
                 DownloadLocations.openOutput(this, uri, append = startOffset > 0).use { output ->
+                    // An append stream that truncated on open would splice the tail of the
+                    // file over its own head; check the length the file really has now.
+                    if (startOffset > 0 && DownloadLocations.fileLength(this, uri) < startOffset) {
+                        throw IOException("Storage truncated the file on open")
+                    }
                     val buffer = ByteArray(512 * 1024)
                     while (true) {
                         checkAlive(job)
@@ -1680,7 +1729,10 @@ class DownloadService : Service() {
         // the appender writes, so the network stays busy through an append and
         // the append never waits for a segment that is still in flight.
         markStage(id, "segments")
-        val concurrency = segmentConcurrency(AppPrefs.downloadSegmentConcurrency(this))
+        val concurrency = effectiveConnections(
+            configured = segmentConcurrency(AppPrefs.downloadSegmentConcurrency(this)),
+            runningDownloads = synchronized(active) { active.size },
+        )
         val tempDir = segmentTempDir(id)
         tempDir.deleteRecursively()
         val keyCache = HashMap<String, ByteArray>()
@@ -1714,6 +1766,11 @@ class DownloadService : Service() {
         var rate = 0L
         try {
             DownloadLocations.openOutput(this, uri, append = plan.truncateTo > 0L).use { output ->
+                // A provider that opens an append stream by truncating the file would
+                // leave a short file that still looks whole. Check before writing.
+                if (plan.truncateTo > 0L && DownloadLocations.fileLength(this, uri) < plan.truncateTo) {
+                    throw IOException("Storage truncated the file on open (${DownloadLocations.fileLength(this, uri)} of ${plan.truncateTo})")
+                }
                 if (initUrl != null && !initDone && index == 0) {
                     checkAlive(job)
                     val initBytes = fetchBytesWith(client, initUrl, record)
@@ -2078,6 +2135,9 @@ class DownloadService : Service() {
         var rate = 0L
         try {
             DownloadLocations.openOutput(this, uri, append = received > 0L).use { output ->
+                if (received > 0L && DownloadLocations.fileLength(this, uri) < received) {
+                    throw IOException("Storage truncated the file on open")
+                }
                 while (true) {
                     checkAlive(job)
                     val ranges = (0 until connections).mapNotNull { offset ->
@@ -2460,13 +2520,9 @@ class DownloadService : Service() {
                     android.R.drawable.ic_media_pause,
                 ),
             )
-            builder.addAction(
-                actionPending(
-                    ACTION_CANCEL_ALL,
-                    R.string.download_notification_cancel_all,
-                    android.R.drawable.ic_delete,
-                ),
-            )
+            // No delete action here: a notification button is one stray tap away and
+            // deleting is irreversible. Stopping the queue is what a notification needs
+            // to offer; deleting lives in the app, where it asks first.
         }
         return builder.build()
     }
@@ -2680,6 +2736,15 @@ internal const val DIRECT_PIECES_PER_CONNECTION = 2
 internal data class ByteRange(val start: Long, val end: Long) {
     val length: Long get() = end - start + 1L
 }
+
+/**
+ * How many connections one download may open right now. Two downloads each opening four
+ * connections to the same host is eight requests at once, and a host that answers that
+ * with 502s then looks "overloaded" to a queue that caused it itself. While more than one
+ * download is running, each keeps to a single connection.
+ */
+internal fun effectiveConnections(configured: Int, runningDownloads: Int): Int =
+    if (runningDownloads > 1) 1 else configured.coerceAtLeast(1)
 
 internal fun directConcurrency(configured: Int): Int =
     configured.coerceIn(1, MAX_DIRECT_CONNECTIONS)

@@ -408,6 +408,7 @@
     <string name="download_received">تم استلام %1$s</string>
     <string name="download_link_expired">انتهت صلاحية الرابط، أضفه من جديد</string>
     <string name="download_link_expired_retry">انتهت صلاحية الرابط، اضغط ↻ للتجديد</string>
+    <string name="download_error_network">الاتصال بالمصدر انقطع. دوس إعادة محاولة تاني.</string>
     <string name="download_error_stalled">التنزيل مش بيتقدم، جرّب تاني</string>
     <string name="download_error_no_audio">المصدر ده مفيهوش نسخة فيها صوت. اختار مصدر تاني.</string>
     <string name="download_error_no_folder">مش قادر يوصل لمجلد التنزيلات. اختار المجلد تاني من الإعدادات.</string>
