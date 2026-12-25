@@ -47,6 +47,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -1561,7 +1562,8 @@ class DownloadService : Service() {
             val contentLength = response.body?.contentLength() ?: -1L
             val partial = response.code == 206
             val total = when {
-                partial && contentLength >= 0 -> startOffset + contentLength
+                partial -> parseContentRange(response.header("Content-Range"))?.total
+                    ?: throw IOException("Missing total length in Content-Range")
                 contentLength >= 0 -> contentLength
                 record.totalBytes > 0 -> record.totalBytes
                 else -> 0L
@@ -1668,7 +1670,7 @@ class DownloadService : Service() {
                     when (method) {
                         "NONE" -> currentKey = null
                         "AES-128" -> {
-                            val keyUri = Regex("URI=\\"([^\\"]+)\\"").find(trimmed)?.groupValues?.get(1)
+                            val keyUri = Regex("""URI="([^"]+)"""").find(trimmed)?.groupValues?.get(1)
                                 ?: throw IOException(getString(R.string.download_unsupported))
                             val iv = Regex("IV=0[xX]([0-9a-fA-F]+)").find(trimmed)?.groupValues?.get(1) ?: ""
                             currentKey = absolute(mediaPlaylistUrl, keyUri) to iv
