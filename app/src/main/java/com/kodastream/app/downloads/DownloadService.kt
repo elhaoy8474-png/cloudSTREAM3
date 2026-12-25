@@ -2045,7 +2045,7 @@ class DownloadService : Service() {
                 if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
                 if (response.code == 206) {
                     val parsed = parseContentRange(response.header("Content-Range"))
-                    val validProbe = isExpectedContentRange(parsed, 0L, 0L) && parsed!!.total > 0L
+                    val validProbe = isExpectedContentRange(parsed, 0L, 0L) && (parsed?.total ?: -1L) > 0L
                     RangeProbe(supported = validProbe, total = parsed?.total ?: -1L)
                 } else {
                     val total = response.body?.contentLength() ?: -1L
