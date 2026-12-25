@@ -1350,4 +1350,8 @@
     <string name="player_preferred_audio_lang_summary">Default language track when multiple are available</string>
     <string name="player_subtitles_style">Subtitle appearance</string>
     <string name="player_subtitles_style_summary">Customize subtitle font, size, colors, and background</string>
+    <string name="source_health_unknown">Not checked yet</string>
+    <string name="source_health_healthy">Healthy</string>
+    <string name="source_health_degraded">Slow or failing</string>
+    <string name="source_health_unavailable">Temporarily unavailable</string>
 </resources>

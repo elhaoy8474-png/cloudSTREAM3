@@ -1253,4 +1253,8 @@
     <string name="skip_type_intro">المقدمة</string>
     <string name="skip_type_preview">المعاينة</string>
     <string name="skip_type_format" formatted="true">تخطي %s</string>
+    <string name="source_health_unknown">لم يُختبر بعد</string>
+    <string name="source_health_healthy">يعمل بشكل جيد</string>
+    <string name="source_health_degraded">بطيء أو به أخطاء</string>
+    <string name="source_health_unavailable">غير متاح مؤقتًا</string>
 </resources>

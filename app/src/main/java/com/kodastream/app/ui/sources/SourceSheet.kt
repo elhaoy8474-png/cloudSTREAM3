@@ -42,6 +42,8 @@ import androidx.lifecycle.viewModelScope
 import com.kodastream.app.R
 import com.kodastream.app.data.AppPrefs
 import com.kodastream.app.engine.Engine
+import com.kodastream.app.engine.ProviderHealthMonitor
+import com.kodastream.app.engine.ProviderHealthState
 import com.kodastream.app.ui.components.loadedPluginSettings
 import com.kodastream.app.ui.components.openExtensionSettings
 import com.lagradost.cloudstream3.MainAPI
@@ -129,6 +131,7 @@ fun SourceSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
     val revision by PluginManager.revision.collectAsState()
+    val providerHealth by ProviderHealthMonitor.snapshots.collectAsState()
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
             Text(
@@ -169,10 +172,16 @@ fun SourceSheet(
                         val settings = remember(revision, api.sourcePlugin) {
                             loadedPluginSettings(api.sourcePlugin)
                         }
+                        val healthLabel = when (providerHealth[api.name]?.state) {
+                            ProviderHealthState.HEALTHY -> stringResource(R.string.source_health_healthy)
+                            ProviderHealthState.DEGRADED -> stringResource(R.string.source_health_degraded)
+                            ProviderHealthState.UNAVAILABLE -> stringResource(R.string.source_health_unavailable)
+                            null -> stringResource(R.string.source_health_unknown)
+                        }
                         SourceRow(
                             name = api.name,
                             selected = selected == api.name,
-                            supporting = if (canFillHome) null else stringResource(R.string.source_no_home),
+                            supporting = if (!canFillHome) stringResource(R.string.source_no_home) else healthLabel,
                             enabled = canFillHome,
                             onSettings = settings?.let { open -> { context.openExtensionSettings(open) } },
                             onClick = { onSelect(api.name) },

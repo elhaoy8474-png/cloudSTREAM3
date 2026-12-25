@@ -5,57 +5,63 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * The playlist is the resume identity: a segment number only means something inside the
+ * playlist it was counted in, so a fingerprint covers every segment in order with its key
+ * and byte range, plus the media sequence and the init map.
+ */
 class HlsPlaylistIdentityTest {
 
-    private val parts = listOf(
-        "https://cdn.example/seg0.ts|||-1@0",
-        "https://cdn.example/seg1.ts|||-1@0",
-        "https://cdn.example/seg2.ts|||-1@0",
+    private val segments = listOf(
+        "https://cdn.example/seg0.ts",
+        "https://cdn.example/seg1.ts",
+        "https://cdn.example/seg2.ts",
     )
+    private val keys = listOf("||", "||", "||")
+
+    private fun key(
+        urls: List<String> = segments,
+        descriptors: List<String> = keys,
+        sequence: Long = 0L,
+        init: String? = null,
+    ) = hlsPlaylistKey(sequence, urls, descriptors, init)
 
     @Test
     fun theSamePlaylistKeepsTheSameFingerprint() {
-        assertEquals(
-            hlsPlaylistFingerprint(0L, null, parts),
-            hlsPlaylistFingerprint(0L, null, parts.toList()),
-        )
+        assertEquals(key(), key(urls = segments.toList()))
     }
 
     @Test
     fun aChangeInAMiddleSegmentIsVisible() {
-        // The old key only looked at the first and last segment, so this was invisible.
-        val changed = listOf(parts[0], "https://cdn.example/other1.ts|||-1@0", parts[2])
-        assertNotEquals(hlsPlaylistFingerprint(0L, null, parts), hlsPlaylistFingerprint(0L, null, changed))
+        val changed = listOf(segments[0], "https://cdn.example/other1.ts", segments[2])
+        assertNotEquals(key(), key(urls = changed))
     }
 
     @Test
     fun aRotatedMediaSequenceChangesTheFingerprint() {
-        assertNotEquals(hlsPlaylistFingerprint(0L, null, parts), hlsPlaylistFingerprint(120L, null, parts))
+        assertNotEquals(key(), key(sequence = 120L))
     }
 
     @Test
     fun aDifferentInitSegmentChangesTheFingerprint() {
-        assertNotEquals(
-            hlsPlaylistFingerprint(0L, null, parts),
-            hlsPlaylistFingerprint(0L, "https://cdn.example/init.mp4", parts),
-        )
+        assertNotEquals(key(), key(init = "https://cdn.example/init.mp4"))
     }
 
     @Test
     fun aDifferentKeyOrByteRangeChangesTheFingerprint() {
-        val keyed = listOf("https://cdn.example/seg0.ts|https://cdn.example/key|00||-1@0") + parts.drop(1)
-        assertNotEquals(hlsPlaylistFingerprint(0L, null, parts), hlsPlaylistFingerprint(0L, null, keyed))
-        val ranged = listOf("https://cdn.example/seg0.ts|||1024@0") + parts.drop(1)
-        assertNotEquals(hlsPlaylistFingerprint(0L, null, parts), hlsPlaylistFingerprint(0L, null, ranged))
+        val keyed = listOf("https://cdn.example/key|00|", "||", "||")
+        assertNotEquals(key(), key(descriptors = keyed))
+        val ranged = listOf("|bytes=0-1023", "||", "||")
+        assertNotEquals(key(), key(descriptors = ranged))
     }
 
     @Test
     fun theFingerprintIsSha256Hex() {
-        assertEquals(64, hlsPlaylistFingerprint(0L, null, parts).length)
+        assertEquals(64, key().length)
     }
 
     @Test
     fun anEmptyPlaylistHasNoFingerprint() {
-        assertTrue(hlsPlaylistFingerprint(0L, null, emptyList()).isEmpty())
+        assertTrue(hlsPlaylistKey(0L, emptyList()).isEmpty())
     }
 }
