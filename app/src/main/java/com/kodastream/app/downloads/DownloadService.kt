@@ -67,10 +67,6 @@ import java.net.UnknownHostException
 import java.time.Duration
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
-import javax.crypto.Cipher
-import javax.crypto.CipherInputStream
-import javax.crypto.spec.IvParameterSpec
-import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.SSLException
 
 /**
@@ -1629,12 +1625,6 @@ class DownloadService : Service() {
         }
     }
 
-    private class Segment(
-        val url: String,
-        val key: Pair<String, String>?,
-        val byteRange: HlsByteRange? = null,
-    )
-
     /** An HLS stream: fetch the playlist, download every segment (AES-128 aware), append to one .ts file. */
     private suspend fun downloadHls(id: String, job: Job?) {
         val record = DownloadStore.find(this, id) ?: return
@@ -1665,7 +1655,7 @@ class DownloadService : Service() {
         } catch (error: IllegalArgumentException) {
             throw IOException("Invalid HLS byte-range playlist: ${error.message}", error)
         }
-        val segments = ArrayList<Segment>(parsedPlaylist.segments.size)
+        val segments = ArrayList<HlsDownloadSegment>(parsedPlaylist.segments.size)
         for (line in text.lineSequence()) {
             val trimmed = line.trim()
             if (trimmed.startsWith("#EXT-X-MEDIA-SEQUENCE")) {
@@ -1686,7 +1676,7 @@ class DownloadService : Service() {
             } else if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
                 val parsedSegment = parsedPlaylist.segments.getOrNull(segments.size)
                     ?: throw IOException("Invalid HLS segment list")
-                segments += Segment(parsedSegment.url, currentKey, parsedSegment.byteRange)
+                segments += HlsDownloadSegment(parsedSegment.url, currentKey, parsedSegment.byteRange)
             }
         }
         if (segments.isEmpty()) throw IOException("No segments in the playlist")
@@ -1703,7 +1693,7 @@ class DownloadService : Service() {
             mediaSequence = mediaSequence,
             segmentUrls = segments.map { it.url },
             keyDescriptors = segments.map { segment ->
-                "${segment.key?.first.orEmpty()}|${segment.key?.second.orEmpty()}"
+                "${segment.key?.first.orEmpty()}|${segment.key?.second.orEmpty()}|${segment.byteRange?.httpHeader.orEmpty()}"
             },
             initUrl = initUrl?.let { "$it|${initByteRange?.httpHeader.orEmpty()}" },
         )
@@ -1780,6 +1770,13 @@ class DownloadService : Service() {
         tempDir.deleteRecursively()
         val keyCache = HashMap<String, ByteArray>()
         val client = clientFor(record)
+        val segmentFetcher = HlsSegmentFetcher(
+            fetchBytes = { url, range -> fetchBytesWith(client, url, record, range) },
+            requestFor = { url, range -> requestFor(url, client, record.headers, range) },
+            execute = { request, consume ->
+                runDownloadCall(record.id, client, request) { response -> consume(response) }
+            },
+        )
         val segmentPool = if (concurrency > 1) segmentClient(client, concurrency) else null
         val service = this
 
@@ -1863,9 +1860,13 @@ class DownloadService : Service() {
                                             try {
                                                 permits.withPermit {
                                                     checkAlive(job)
-                                                    fetchSegmentToFile(
-                                                        client = segmentPool,
-                                                        record = record,
+                                                    HlsSegmentFetcher(
+                                                        fetchBytes = { url, range -> fetchBytesWith(segmentPool, url, record, range) },
+                                                        requestFor = { url, range -> requestFor(url, segmentPool, record.headers, range) },
+                                                        execute = { request, consume ->
+                                                            runDownloadCall(record.id, segmentPool, request) { response -> consume(response) }
+                                                        },
+                                                    ).fetchToFile(
                                                         segment = segments[segmentIndex],
                                                         index = segmentIndex,
                                                         mediaSequence = mediaSequence,
@@ -1988,7 +1989,7 @@ class DownloadService : Service() {
                         }
                         val segment = segments[index]
                         val segmentStartedAt = System.currentTimeMillis()
-                        val bytes = fetchSegmentBytes(client, record, segment, index, mediaSequence, keyCache)
+                        val bytes = segmentFetcher.fetchBytes(segment, index, mediaSequence, keyCache)
                         output.write(bytes)
                         output.flush()
                         index++
@@ -2276,134 +2277,6 @@ class DownloadService : Service() {
         }
         output.flush()
         return written
-    }
-
-    /**
-     * One segment, decrypted when the playlist gave it a key. The AES key is
-     * fetched once per playlist and reused, not once per segment.
-     */
-    private fun fetchSegmentBytes(
-        client: OkHttpClient,
-        record: DownloadStore.Download,
-        segment: Segment,
-        index: Int,
-        mediaSequence: Long,
-        keyCache: MutableMap<String, ByteArray>,
-    ): ByteArray {
-        val raw = fetchBytesWith(client, segment.url, record, segment.byteRange)
-        val key = segment.key ?: return raw
-        val (keyUrl, ivHex) = key
-        val keyBytes = synchronized(keyCache) {
-            keyCache.getOrPut(keyUrl) { fetchBytesWith(client, keyUrl, record) }
-        }
-        if (keyBytes.size != 16) throw IOException("Bad AES key length ${keyBytes.size}")
-        val cipher = Cipher.getInstance("AES/CBC/NoPadding")
-        cipher.init(
-            Cipher.DECRYPT_MODE,
-            SecretKeySpec(keyBytes, "AES"),
-            IvParameterSpec(segmentIv(ivHex, mediaSequence + index)),
-        )
-        return cipher.doFinal(raw)
-    }
-
-    /**
-     * The IV a segment is decrypted with: the playlist's own when it states one,
-     * otherwise the segment's media sequence number, big endian.
-     */
-    private fun segmentIv(ivHex: String, sequence: Long): ByteArray =
-        if (ivHex.isNotBlank()) {
-            ivHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-        } else {
-            ByteArray(16).also { buffer ->
-                var n = sequence
-                for (i in 15 downTo 0) {
-                    buffer[i] = (n and 0xFF).toByte()
-                    n = n shr 8
-                }
-            }
-        }
-
-    /**
-     * One segment straight into its cache file. The body is copied block by
-     * block and an encrypted one is decrypted through a cipher stream, so no
-     * segment is ever held whole in memory - which is what lets several of them
-     * be in flight on a phone.
-     */
-    private fun fetchSegmentToFile(
-        client: OkHttpClient,
-        record: DownloadStore.Download,
-        segment: Segment,
-        index: Int,
-        mediaSequence: Long,
-        keyCache: MutableMap<String, ByteArray>,
-        file: File,
-    ) {
-        val cipher = segment.key?.let { (keyUrl, ivHex) ->
-            val keyBytes = synchronized(keyCache) {
-                keyCache.getOrPut(keyUrl) { fetchBytesWith(client, keyUrl, record) }
-            }
-            // AES-128 is exactly 16 bytes. Anything else is a challenge page or a
-            // rotated key, and decrypting with it would write garbage into the file.
-            if (keyBytes.size != 16) throw IOException("Bad AES key length ${keyBytes.size}")
-            Cipher.getInstance("AES/CBC/NoPadding").apply {
-                init(
-                    Cipher.DECRYPT_MODE,
-                    SecretKeySpec(keyBytes, "AES"),
-                    IvParameterSpec(segmentIv(ivHex, mediaSequence + index)),
-                )
-            }
-        }
-        var declaredLength = -1L
-        runDownloadCall(record.id, client, requestFor(segment.url, client, record.headers, segment.byteRange)) { response ->
-            if (segment.byteRange != null) {
-                if (response.code != 206) throw IOException("HLS byte range was not honoured: HTTP ${response.code}")
-                val parsed = parseContentRange(response.header("Content-Range"))
-                if (!isExpectedContentRange(
-                        parsed,
-                        segment.byteRange.offset,
-                        segment.byteRange.endInclusive,
-                    )
-                ) {
-                    throw IOException("HLS segment Content-Range does not match requested bytes")
-                }
-            } else if (!response.isSuccessful) {
-                throw httpFailure(response.code)
-            }
-            val body = response.body ?: throw IOException("Empty body")
-            if (segment.byteRange != null && body.contentLength() >= 0L &&
-                body.contentLength() != segment.byteRange.length
-            ) {
-                throw IOException("HLS segment Content-Length does not match BYTERANGE")
-            }
-            declaredLength = body.contentLength()
-            // A host that answers a segment request with its own error page is not
-            // serving media: appending it would leave a hole that still looks whole.
-            val mediaType = body.contentType()?.toString()?.lowercase().orEmpty()
-            if (mediaType.startsWith("text/html") ||
-                mediaType.startsWith("application/json") ||
-                mediaType.startsWith("text/plain")
-            ) {
-                throw IOException("Not media: $mediaType")
-            }
-            body.byteStream().use { raw ->
-                val input = if (cipher == null) raw else CipherInputStream(raw, cipher)
-                file.outputStream().use { out ->
-                    val buffer = ByteArray(256 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        out.write(buffer, 0, read)
-                    }
-                }
-                if (input !== raw) input.close()
-            }
-        }
-        // An empty or truncated body is not a segment: appending it would leave
-        // a hole in the file that still looks like a complete download.
-        if (file.length() == 0L) throw IOException("Empty segment $index")
-        if (declaredLength >= 0 && file.length() != declaredLength) {
-            throw IOException("Short segment $index: ${file.length()}/$declaredLength")
-        }
     }
 
     /** Saves the provider's subtitle beside the video, same folder, same name. */
