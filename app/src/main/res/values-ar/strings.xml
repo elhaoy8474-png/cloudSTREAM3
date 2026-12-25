@@ -426,6 +426,15 @@
     <string name="downloads_trash_hidden">مفيش مجلد تنزيلات متحدد، فالسلة جوه تخزين التطبيق ومحدش يقدر يفتحها غيره.</string>
     <string name="downloads_trash_restore">استعادة الكل</string>
     <string name="downloads_trash_empty">تفريغ السلة</string>
+    <string name="downloads_trash_close">إغلاق</string>
+    <string name="downloads_trash_expired">%1$s عنصر قديم اتشال لما فتحت السلة.</string>
+    <string name="downloads_trash_restore_one">استعادة الملف ده</string>
+    <string name="downloads_trash_delete_one">حذف الملف ده نهائي</string>
+    <string name="downloads_trash_delete_title">حذف نهائي؟</string>
+    <string name="downloads_trash_delete_body">%1$s · %2$s هيتحذف نهائي ومش هينفع ترجعه.</string>
+    <string name="downloads_trash_delete_confirm">حذف نهائي</string>
+    <string name="downloads_trash_empty_title">تفريغ السلة؟</string>
+    <string name="downloads_trash_empty_body">%1$s ملف · %2$s هيتحذفوا نهائي ومش هينفع ترجعهم.</string>
     <string name="downloads_delete_file">حذف</string>
     <string name="dl_permission_lost">فُقد إذن المجلد — يتم استخدام الموقع الافتراضي</string>
     <string name="download_notification_channel">التنزيلات</string>

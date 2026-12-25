@@ -18,6 +18,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +30,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -62,6 +65,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.RestoreFromTrash
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -108,6 +112,8 @@ import com.kodastream.app.ui.components.RemoteImage
 import com.kodastream.app.ui.library.formatEtaSeconds
 import com.kodastream.app.ui.library.resolveDownloadErrorLabel
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * The accent is the theme's own secondary (violet in the dark palette) so the
@@ -139,20 +145,40 @@ fun DownloadsScreen(
     var showTrash by remember { mutableStateOf(false) }
     var trashEntries by remember { mutableStateOf(DownloadLocations.trashEntries(context)) }
     var trashVersion by remember { mutableStateOf(0) }
-    // Seven days, then gone. Nothing newer is removed on its own.
+    var trashExpired by remember { mutableStateOf(0) }
+    var emptyTrashAsk by remember { mutableStateOf(false) }
+    var pendingPurge by remember { mutableStateOf<DownloadLocations.TrashEntry?>(null) }
+    // Seven days, then gone. Nothing newer is removed on its own, and the count is kept
+    // so the screen can say what went instead of letting files disappear silently.
     LaunchedEffect(trashVersion) {
-        DownloadLocations.purgeExpiredTrash(context)
+        trashExpired = withContext(Dispatchers.IO) { DownloadLocations.purgeExpiredTrash(context) }
         trashEntries = DownloadLocations.trashEntries(context)
     }
     val active = remember(downloads) { filterDownloads(downloads, DownloadTab.ACTIVE) }
     val completed = remember(downloads) { filterDownloads(downloads, DownloadTab.COMPLETED) }
     val shown = if (tab == DownloadTab.ACTIVE) active else completed
     val groups = remember(shown) { groupDownloads(shown) }
-    val spaceUsed = remember(downloads) { downloadSpaceUsed(downloads) }
+    // What is really on disk, trash included. The old line summed the records' byte
+    // counters, so a file in the trash read as freed space while it still filled storage.
+    var spaceUsed by remember(downloads) { mutableStateOf(downloadSpaceUsed(downloads)) }
+    LaunchedEffect(downloads, trashVersion) {
+        spaceUsed = withContext(Dispatchers.IO) { diskSpaceUsed(context, downloads) }
+    }
     val selecting = selected.isNotEmpty()
 
     fun toggleSelection(id: String) {
         selected = if (id in selected) selected - id else selected + id
+    }
+
+    fun restoreEntry(entry: DownloadLocations.TrashEntry) {
+        val restored = DownloadLocations.restoreFromTrash(context, entry) ?: return
+        entry.recordJson?.let { json ->
+            runCatching {
+                val record = com.google.gson.Gson().fromJson(json, Download::class.java)
+                DownloadStore.enqueue(context, record.copy(fileUri = restored))
+            }
+        }
+        DownloadLocations.forgetTrashEntry(context, entry)
     }
 
     fun play(download: Download) {
@@ -373,6 +399,18 @@ fun DownloadsScreen(
                             Formatter.formatFileSize(context, size),
                         ),
                     )
+                    // The purge runs when this opens. Saying so keeps it from reading
+                    // as files going missing on their own.
+                    if (trashExpired > 0) {
+                        Text(
+                            stringResource(
+                                R.string.downloads_trash_expired,
+                                trashExpired.toString(),
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Text(
                         stringResource(
                             if (visible) R.string.downloads_trash_visible
@@ -381,44 +419,142 @@ fun DownloadsScreen(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        entries.forEach { entry ->
-                            val restored = DownloadLocations.restoreFromTrash(context, entry)
-                            if (restored != null) {
-                                entry.recordJson?.let { json ->
-                                    runCatching {
-                                        val record = com.google.gson.Gson()
-                                            .fromJson(json, Download::class.java)
-                                        DownloadStore.enqueue(
-                                            context,
-                                            record.copy(fileUri = restored),
+                    if (entries.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .heightIn(max = 240.dp)
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            entries.forEach { entry ->
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = entry.originalName.ifBlank { entry.name },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = Formatter.formatFileSize(context, entry.sizeBytes),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    IconButton(onClick = {
+                                        restoreEntry(entry)
+                                        trashVersion++
+                                    }) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Restore,
+                                            contentDescription = stringResource(
+                                                R.string.downloads_trash_restore_one,
+                                            ),
+                                            tint = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                    IconButton(onClick = { pendingPurge = entry }) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Delete,
+                                            contentDescription = stringResource(
+                                                R.string.downloads_trash_delete_one,
+                                            ),
+                                            tint = MaterialTheme.colorScheme.error,
                                         )
                                     }
                                 }
-                                DownloadLocations.forgetTrashEntry(context, entry)
                             }
                         }
-                        trashVersion++
-                        showTrash = false
-                    },
-                ) {
-                    Text(stringResource(R.string.downloads_trash_restore))
+                        // Both bulk actions live down here, not in the dialog's button
+                        // slots: a hand reaching to dismiss a dialog must not be able to
+                        // wipe the trash on the way out.
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(onClick = {
+                                entries.forEach { restoreEntry(it) }
+                                trashVersion++
+                            }) {
+                                Text(stringResource(R.string.downloads_trash_restore))
+                            }
+                            TextButton(onClick = { emptyTrashAsk = true }) {
+                                Text(
+                                    text = stringResource(R.string.downloads_trash_empty),
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showTrash = false }) {
+                    Text(stringResource(R.string.downloads_trash_close))
+                }
+            },
+        )
+    }
+
+    if (emptyTrashAsk) {
+        val entries = trashEntries
+        AlertDialog(
+            onDismissRequest = { emptyTrashAsk = false },
+            title = { Text(stringResource(R.string.downloads_trash_empty_title)) },
+            text = {
+                Text(
+                    stringResource(
+                        R.string.downloads_trash_empty_body,
+                        entries.size.toString(),
+                        Formatter.formatFileSize(context, entries.sumOf { it.sizeBytes }),
+                    ),
+                )
+            },
+            // Cancel is the right-hand button, where a thumb goes to close a dialog.
+            // Emptying the trash is permanent, so it is the deliberate reach instead.
+            confirmButton = {
+                TextButton(onClick = { emptyTrashAsk = false }) {
+                    Text(stringResource(R.string.cancel))
                 }
             },
             dismissButton = {
-                TextButton(
-                    onClick = {
-                        entries.forEach { DownloadLocations.purgeTrashEntry(context, it) }
-                        trashVersion++
-                        showTrash = false
-                    },
-                ) {
+                TextButton(onClick = {
+                    entries.forEach { DownloadLocations.purgeTrashEntry(context, it) }
+                    emptyTrashAsk = false
+                    showTrash = false
+                    trashVersion++
+                }) {
                     Text(
                         text = stringResource(R.string.downloads_trash_empty),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+        )
+    }
+
+    pendingPurge?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { pendingPurge = null },
+            title = { Text(stringResource(R.string.downloads_trash_delete_title)) },
+            text = {
+                Text(
+                    stringResource(
+                        R.string.downloads_trash_delete_body,
+                        entry.originalName.ifBlank { entry.name },
+                        Formatter.formatFileSize(context, entry.sizeBytes),
+                    ),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { pendingPurge = null }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    DownloadLocations.purgeTrashEntry(context, entry)
+                    pendingPurge = null
+                    trashVersion++
+                }) {
+                    Text(
+                        text = stringResource(R.string.downloads_trash_delete_confirm),
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
@@ -1677,4 +1813,17 @@ private fun SheetAction(
             color = tint,
         )
     }
+}
+
+/**
+ * What the downloads take up on disk, trash included. Reading the files is the only
+ * honest answer: a record's byte counter keeps counting a file that has been moved
+ * into the trash, and a trashed file still fills storage.
+ */
+private fun diskSpaceUsed(context: Context, downloads: List<Download>): Long {
+    val files = downloads.sumOf { item ->
+        val uri = item.fileUri ?: return@sumOf 0L
+        runCatching { DownloadLocations.fileLength(context, uri) }.getOrDefault(0L)
+    }
+    return files + DownloadLocations.trashSizeBytes(context)
 }

@@ -629,7 +629,10 @@ object DownloadLocations {
 
     /** One file waiting in the trash, with everything needed to put it back. */
     data class TrashEntry(
+        /** The name the file has inside the trash, which may carry a "(2)" suffix. */
         val name: String = "",
+        /** The name it had in the downloads folder, used when it is put back. */
+        val originalName: String = "",
         val sizeBytes: Long = 0L,
         val deletedAt: Long = 0L,
         val originalFileUri: String? = null,
@@ -683,7 +686,10 @@ object DownloadLocations {
         val name = download.fileName.ifBlank { "download" }
         val movedUri = moveFile(context, fileUri, download.folderUri, folder, name) ?: return null
         val entry = TrashEntry(
-            name = name,
+            // The trash may have renamed it to dodge a duplicate; that is the name to
+            // look for later, while the original is the one it goes back under.
+            name = displayName(context, movedUri) ?: name,
+            originalName = name,
             sizeBytes = size,
             deletedAt = System.currentTimeMillis(),
             originalFileUri = fileUri,
@@ -707,6 +713,10 @@ object DownloadLocations {
         targetFolderUri: String,
         name: String,
     ): String? {
+        // Never land on a name the folder already holds. A rename over an existing file
+        // loses it, and the trash would then hold two entries pointing at one file.
+        // "episode.mp4" becomes "episode (2).mp4" instead.
+        val safeName = uniqueFileName(name, folderChildNames(context, targetFolderUri))
         if (fileUri.startsWith("content://") && targetFolderUri.startsWith("content://")) {
             val source = Uri.parse(fileUri)
             val parent = sourceFolderUri?.let { Uri.parse(it) }
@@ -719,7 +729,7 @@ object DownloadLocations {
             }
             // Copy into the trash, verify the byte count, and only then delete.
             val folder = folderDoc(context, targetFolderUri) ?: return null
-            val created = folder.createFile("application/octet-stream", name) ?: return null
+            val created = folder.createFile("application/octet-stream", safeName) ?: return null
             val copied = runCatching {
                 context.contentResolver.openInputStream(source)?.use { input ->
                     context.contentResolver.openOutputStream(created.uri)?.use { output ->
@@ -746,7 +756,7 @@ object DownloadLocations {
         val source = File(Uri.parse(fileUri).path ?: return null)
         val dir = File(Uri.parse(targetFolderUri).path ?: return null)
         if (!dir.exists() && !dir.mkdirs()) return null
-        val destination = File(dir, name)
+        val destination = File(dir, safeName)
         if (source.renameTo(destination)) return Uri.fromFile(destination).toString()
         return null
     }
@@ -756,8 +766,36 @@ object DownloadLocations {
         val target = entry.originalFolderUri?.takeIf { folderExists(context, it) }
             ?: validTree(context)?.uri?.toString()
             ?: return null
-        return moveFile(context, entry.trashUri, null, target, entry.name)
+        return moveFile(
+            context,
+            entry.trashUri,
+            null,
+            target,
+            entry.originalName.ifBlank { entry.name },
+        )
     }
+
+    /** The name a file actually has at [uriString], or null when it cannot be read. */
+    fun displayName(context: Context, uriString: String): String? = runCatching {
+        if (uriString.startsWith("content://")) {
+            DocumentFile.fromSingleUri(context, Uri.parse(uriString))?.name
+        } else {
+            File(Uri.parse(uriString).path ?: "").name
+        }
+    }.getOrNull()
+
+    /** The names a folder already holds, so a move cannot land on top of one. */
+    private fun folderChildNames(context: Context, folderUri: String): Set<String> = runCatching {
+        if (folderUri.startsWith("content://")) {
+            DocumentFile.fromTreeUri(context, Uri.parse(folderUri))
+                ?.listFiles()
+                ?.mapNotNull { it.name }
+                ?.toSet()
+                .orEmpty()
+        } else {
+            File(Uri.parse(folderUri).path ?: "").list()?.toSet().orEmpty()
+        }
+    }.getOrDefault(emptySet())
 
     /** Drops one entry from the list. Does not touch the file. */
     fun forgetTrashEntry(context: Context, entry: TrashEntry) {
@@ -932,6 +970,23 @@ object DownloadLocations {
     /** Pure decision logic: returns true when free space is known and insufficient. */
     fun shouldBlockForSpace(freeBytes: Long, remainingBytes: Long): Boolean =
         freeBytes in 0 until remainingBytes
+}
+
+/**
+ * A name that is free in the folder it is going into: "episode.mp4" becomes
+ * "episode (2).mp4" when that name is taken. Pure, so the rule can be tested
+ * without a device. A move must never land on an existing file, because a rename
+ * over one loses it.
+ */
+internal fun uniqueFileName(name: String, taken: Set<String>): String {
+    if (name.isEmpty()) return name
+    if (name !in taken) return name
+    val dot = name.lastIndexOf('.')
+    val base = if (dot > 0) name.substring(0, dot) else name
+    val extension = if (dot > 0) name.substring(dot) else ""
+    var suffix = 2
+    while ("$base ($suffix)$extension" in taken) suffix++
+    return "$base ($suffix)$extension"
 }
 
 /**

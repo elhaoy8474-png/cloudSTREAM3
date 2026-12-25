@@ -417,6 +417,15 @@
     <string name="downloads_trash_hidden">No download folder was picked, so this trash sits in the app\'s own storage and only the app can open it.</string>
     <string name="downloads_trash_restore">Restore all</string>
     <string name="downloads_trash_empty">Empty trash</string>
+    <string name="downloads_trash_close">Close</string>
+    <string name="downloads_trash_expired">%1$s expired item(s) were removed when this opened.</string>
+    <string name="downloads_trash_restore_one">Restore this file</string>
+    <string name="downloads_trash_delete_one">Delete this file for good</string>
+    <string name="downloads_trash_delete_title">Delete for good?</string>
+    <string name="downloads_trash_delete_body">%1$s · %2$s will be deleted for good. This cannot be undone.</string>
+    <string name="downloads_trash_delete_confirm">Delete for good</string>
+    <string name="downloads_trash_empty_title">Empty the trash?</string>
+    <string name="downloads_trash_empty_body">%1$s files · %2$s will be deleted for good. This cannot be undone.</string>
     <string name="downloads_delete_file">Delete</string>
     <string name="dl_permission_lost">Folder permission lost - using the default location</string>
     <string name="download_notification_channel">Downloads</string>
