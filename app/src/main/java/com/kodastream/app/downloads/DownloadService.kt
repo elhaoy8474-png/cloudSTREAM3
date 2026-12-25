@@ -1629,7 +1629,11 @@ class DownloadService : Service() {
         }
     }
 
-    private class Segment(val url: String, val key: Pair<String, String>?)
+    private class Segment(
+        val url: String,
+        val key: Pair<String, String>?,
+        val byteRange: HlsByteRange? = null,
+    )
 
     /** An HLS stream: fetch the playlist, download every segment (AES-128 aware), append to one .ts file. */
     private suspend fun downloadHls(id: String, job: Job?) {
@@ -1656,36 +1660,39 @@ class DownloadService : Service() {
 
         var mediaSequence = 0L
         var currentKey: Pair<String, String>? = null
-        val segments = ArrayList<Segment>()
+        val parsedPlaylist = try {
+            parseHlsByteRangePlaylist(text, mediaPlaylistUrl)
+        } catch (error: IllegalArgumentException) {
+            throw IOException("Invalid HLS byte-range playlist: ${error.message}", error)
+        }
+        val segments = ArrayList<Segment>(parsedPlaylist.segments.size)
         for (line in text.lineSequence()) {
             val trimmed = line.trim()
-            when {
-                trimmed.startsWith("#EXT-X-MEDIA-SEQUENCE") ->
-                    mediaSequence = trimmed.substringAfter(":").toLongOrNull() ?: 0
-
-                trimmed.startsWith("#EXT-X-KEY") -> {
-                    val method = Regex("METHOD=([^,]+)").find(trimmed)
-                        ?.groupValues?.get(1)?.trim()?.trim('"')
-                    when (method) {
-                        "NONE" -> currentKey = null
-                        "AES-128" -> {
-                            val keyUri = Regex("""URI="([^"]+)"""").find(trimmed)?.groupValues?.get(1)
-                                ?: throw IOException(getString(R.string.download_unsupported))
-                            val iv = Regex("IV=0[xX]([0-9a-fA-F]+)").find(trimmed)?.groupValues?.get(1) ?: ""
-                            currentKey = absolute(mediaPlaylistUrl, keyUri) to iv
-                        }
-                        else -> throw IOException(getString(R.string.download_unsupported))
+            if (trimmed.startsWith("#EXT-X-MEDIA-SEQUENCE")) {
+                mediaSequence = trimmed.substringAfter(":").toLongOrNull() ?: 0L
+            } else if (trimmed.startsWith("#EXT-X-KEY")) {
+                val method = Regex("METHOD=([^,]+)").find(trimmed)
+                    ?.groupValues?.get(1)?.trim()?.trim('"')
+                when (method) {
+                    "NONE" -> currentKey = null
+                    "AES-128" -> {
+                        val keyUri = Regex("""URI="([^"]+)"""").find(trimmed)?.groupValues?.get(1)
+                            ?: throw IOException(getString(R.string.download_unsupported))
+                        val iv = Regex("IV=0[xX]([0-9a-fA-F]+)").find(trimmed)?.groupValues?.get(1) ?: ""
+                        currentKey = absolute(mediaPlaylistUrl, keyUri) to iv
                     }
+                    else -> throw IOException(getString(R.string.download_unsupported))
                 }
-
-                trimmed.isNotEmpty() && !trimmed.startsWith("#") ->
-                    segments.add(Segment(absolute(mediaPlaylistUrl, trimmed), currentKey))
+            } else if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
+                val parsedSegment = parsedPlaylist.segments.getOrNull(segments.size)
+                    ?: throw IOException("Invalid HLS segment list")
+                segments += Segment(parsedSegment.url, currentKey, parsedSegment.byteRange)
             }
         }
         if (segments.isEmpty()) throw IOException("No segments in the playlist")
 
-        val mapUri = extractMapUri(text)
-        val initUrl = mapUri?.let { absolute(mediaPlaylistUrl, it) }
+        val initUrl = parsedPlaylist.initMap?.url
+        val initByteRange = parsedPlaylist.initMap?.byteRange
 
         val free = DownloadLocations.freeBytes(this)
         if (DownloadLocations.shouldBlockForSpace(free, 50L * 1024 * 1024)) throw NotEnoughSpaceException()
@@ -1698,7 +1705,7 @@ class DownloadService : Service() {
             keyDescriptors = segments.map { segment ->
                 "${segment.key?.first.orEmpty()}|${segment.key?.second.orEmpty()}"
             },
-            initUrl = initUrl,
+            initUrl = initUrl?.let { "$it|${initByteRange?.httpHeader.orEmpty()}" },
         )
         val samePlaylist = record.hlsPlaylistKey.isBlank() || record.hlsPlaylistKey == playlistKey
         DownloadStore.update(this, id) { d ->
@@ -1809,7 +1816,7 @@ class DownloadService : Service() {
                 }
                 if (initUrl != null && !initDone && index == 0) {
                     checkAlive(job)
-                    val initBytes = fetchBytesWith(client, initUrl, record)
+                    val initBytes = fetchBytesWith(client, initUrl, record, initByteRange)
                     output.write(initBytes)
                     output.flush()
                     receivedBytes += initBytes.size
@@ -2283,7 +2290,7 @@ class DownloadService : Service() {
         mediaSequence: Long,
         keyCache: MutableMap<String, ByteArray>,
     ): ByteArray {
-        val raw = fetchBytesWith(client, segment.url, record)
+        val raw = fetchBytesWith(client, segment.url, record, segment.byteRange)
         val key = segment.key ?: return raw
         val (keyUrl, ivHex) = key
         val keyBytes = synchronized(keyCache) {
@@ -2347,9 +2354,27 @@ class DownloadService : Service() {
             }
         }
         var declaredLength = -1L
-        runDownloadCall(record.id, client, requestFor(segment.url, client, record.headers)) { response ->
-            if (!response.isSuccessful) throw httpFailure(response.code)
+        runDownloadCall(record.id, client, requestFor(segment.url, client, record.headers, segment.byteRange)) { response ->
+            if (segment.byteRange != null) {
+                if (response.code != 206) throw IOException("HLS byte range was not honoured: HTTP ${response.code}")
+                val parsed = parseContentRange(response.header("Content-Range"))
+                if (!isExpectedContentRange(
+                        parsed,
+                        segment.byteRange.offset,
+                        segment.byteRange.endInclusive,
+                    )
+                ) {
+                    throw IOException("HLS segment Content-Range does not match requested bytes")
+                }
+            } else if (!response.isSuccessful) {
+                throw httpFailure(response.code)
+            }
             val body = response.body ?: throw IOException("Empty body")
+            if (segment.byteRange != null && body.contentLength() >= 0L &&
+                body.contentLength() != segment.byteRange.length
+            ) {
+                throw IOException("HLS segment Content-Length does not match BYTERANGE")
+            }
             declaredLength = body.contentLength()
             // A host that answers a segment request with its own error page is not
             // serving media: appending it would leave a hole that still looks whole.
@@ -2442,7 +2467,12 @@ class DownloadService : Service() {
 
     // ---- small helpers ----
 
-    private fun requestFor(url: String, http: OkHttpClient, headers: Map<String, String>): Request =
+    private fun requestFor(
+        url: String,
+        http: OkHttpClient,
+        headers: Map<String, String>,
+        byteRange: HlsByteRange? = null,
+    ): Request =
         Request.Builder()
             .url(url)
             .headers(safeHeaders(headers).toHeaders())
@@ -2450,6 +2480,7 @@ class DownloadService : Service() {
                 if (headers.keys.none { it.equals("user-agent", ignoreCase = true) }) {
                     header("User-Agent", USER_AGENT)
                 }
+                byteRange?.let { header("Range", it.httpHeader) }
             }
             .build()
 
@@ -2462,10 +2493,33 @@ class DownloadService : Service() {
     private fun fetchBytes(url: String, record: DownloadStore.Download): ByteArray =
         fetchBytesWith(clientFor(record), url, record)
 
-    private fun fetchBytesWith(client: OkHttpClient, url: String, record: DownloadStore.Download): ByteArray =
-        runDownloadCall(record.id, client, requestFor(url, client, record.headers)) { response ->
-            if (!response.isSuccessful) throw httpFailure(response.code)
-            response.body?.bytes() ?: throw IOException("Empty body")
+    private fun fetchBytesWith(
+        client: OkHttpClient,
+        url: String,
+        record: DownloadStore.Download,
+        byteRange: HlsByteRange? = null,
+    ): ByteArray =
+        runDownloadCall(record.id, client, requestFor(url, client, record.headers, byteRange)) { response ->
+            if (byteRange != null) {
+                if (response.code != 206) throw IOException("HLS byte range was not honoured: HTTP ${response.code}")
+                val parsed = parseContentRange(response.header("Content-Range"))
+                if (!isExpectedContentRange(parsed, byteRange.offset, byteRange.endInclusive)) {
+                    throw IOException("HLS resource Content-Range does not match requested bytes")
+                }
+            } else if (!response.isSuccessful) {
+                throw httpFailure(response.code)
+            }
+            val body = response.body ?: throw IOException("Empty body")
+            if (byteRange != null && body.contentLength() >= 0L &&
+                body.contentLength() != byteRange.length
+            ) {
+                throw IOException("HLS resource Content-Length does not match BYTERANGE")
+            }
+            body.bytes().also { bytes ->
+                if (byteRange != null && bytes.size.toLong() != byteRange.length) {
+                    throw IOException("HLS resource returned ${bytes.size} bytes; expected ${byteRange.length}")
+                }
+            }
         }
 
     private fun absolute(base: String, relative: String): String = try {
