@@ -30,7 +30,7 @@ class HlsByteRangeTest {
     }
 
     @Test
-    fun implicitOffsetIsTrackedPerResolvedResource() {
+    fun implicitOffsetRequiresTheImmediatelyPreviousMediaSegmentToShareTheResource() {
         val playlist = """
             #EXTM3U
             #EXT-X-BYTERANGE:10@20
@@ -41,8 +41,9 @@ class HlsByteRangeTest {
             a.ts
         """.trimIndent()
 
-        val parsed = parseHlsByteRangePlaylist(playlist, "https://cdn.example/path/index.m3u8")
-        assertEquals(HlsByteRange(4, 30), parsed.segments.last().byteRange)
+        assertThrows(IllegalArgumentException::class.java) {
+            parseHlsByteRangePlaylist(playlist, "https://cdn.example/path/index.m3u8")
+        }
     }
 
     @Test
