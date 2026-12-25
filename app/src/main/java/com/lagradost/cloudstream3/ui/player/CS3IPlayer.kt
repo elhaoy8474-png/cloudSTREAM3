@@ -760,7 +760,14 @@ class CS3IPlayer : IPlayer {
                 it.key.equals("User-Agent", ignoreCase = true)
             }?.value ?: USER_AGENT
 
-            val baseClient = if (ignoreSSL) insecurePlayerClient else app.baseClient
+            // Playback gets its own timeouts. The shared base client carries the default
+            // ten-second read timeout, which is fine for a metadata call and far too
+            // short for a video stream that is being buffered ahead.
+            val playbackClient = (if (ignoreSSL) insecurePlayerClient else app.baseClient)
+                .newBuilder()
+                .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            val baseClient = playbackClient
             val source = if (interceptor == null) {
                 OkHttpDataSource.Factory(baseClient).setUserAgent(userAgent)
             } else {
@@ -795,9 +802,11 @@ class CS3IPlayer : IPlayer {
             return try {
                 val databaseProvider = StandaloneDatabaseProvider(context)
                 SimpleCache(
-                    File(
-                        context.cacheDir, "exoplayer"
-                    ).also { it.deleteRecursively() }, // Ensures always fresh file
+                    // The cache directory is no longer wiped at every process start: that
+                    // threw away everything already fetched each time the app opened, so
+                    // a disk cache could never help anyone. A corrupt cache is still
+                    // cleared by the catch below.
+                    File(context.cacheDir, "exoplayer"),
                     LeastRecentlyUsedCacheEvictor(cacheSize),
                     databaseProvider
                 )

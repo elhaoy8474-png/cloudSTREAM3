@@ -31,6 +31,7 @@ internal class HlsSegmentFetcher(
         mediaSequence: Long,
         keyCache: MutableMap<String, ByteArray>,
     ): ByteArray {
+        requireNotEncryptedRange(segment)
         val raw = fetchResourceBytes(segment.url, segment.byteRange)
         return decryptIfNeeded(raw, segment.key, index, mediaSequence, keyCache)
     }
@@ -42,6 +43,7 @@ internal class HlsSegmentFetcher(
         keyCache: MutableMap<String, ByteArray>,
         file: File,
     ) {
+        requireNotEncryptedRange(segment)
         val cipher = createCipher(segment.key, index, mediaSequence, keyCache)
         var declaredLength = -1L
         execute(requestFor(segment.url, segment.byteRange)) { response ->
@@ -103,6 +105,17 @@ internal class HlsSegmentFetcher(
     ): ByteArray {
         val cipher = createCipher(key, index, mediaSequence, keyCache) ?: return raw
         return cipher.doFinal(raw)
+    }
+
+    /**
+     * A byte range inside an AES-128 segment needs the cipher state of everything before
+     * it, which this downloader does not keep: decrypting the range alone with the
+     * segment IV writes garbage that still looks like a finished file. Refuse it.
+     */
+    private fun requireNotEncryptedRange(segment: HlsDownloadSegment) {
+        if (segment.byteRange != null && segment.key != null) {
+            throw IOException("Encrypted HLS byte-range segments are not supported")
+        }
     }
 
     private fun createCipher(
