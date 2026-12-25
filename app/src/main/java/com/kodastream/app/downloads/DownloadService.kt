@@ -1771,11 +1771,12 @@ class DownloadService : Service() {
         val keyCache = HashMap<String, ByteArray>()
         val client = clientFor(record)
         val segmentFetcher = HlsSegmentFetcher(
-            fetchBytes = { url, range -> fetchBytesWith(client, url, record, range) },
+            fetchResourceBytes = { url, range -> fetchBytesWith(client, url, record, range) },
             requestFor = { url, range -> requestFor(url, client, record.headers, range) },
             execute = { request, consume ->
                 runDownloadCall(record.id, client, request) { response -> consume(response) }
             },
+            httpFailure = ::httpFailure,
         )
         val segmentPool = if (concurrency > 1) segmentClient(client, concurrency) else null
         val service = this
@@ -1861,11 +1862,12 @@ class DownloadService : Service() {
                                                 permits.withPermit {
                                                     checkAlive(job)
                                                     HlsSegmentFetcher(
-                                                        fetchBytes = { url, range -> fetchBytesWith(segmentPool, url, record, range) },
+                                                        fetchResourceBytes = { url, range -> fetchBytesWith(segmentPool, url, record, range) },
                                                         requestFor = { url, range -> requestFor(url, segmentPool, record.headers, range) },
                                                         execute = { request, consume ->
                                                             runDownloadCall(record.id, segmentPool, request) { response -> consume(response) }
                                                         },
+                                                        httpFailure = ::httpFailure,
                                                     ).fetchToFile(
                                                         segment = segments[segmentIndex],
                                                         index = segmentIndex,
