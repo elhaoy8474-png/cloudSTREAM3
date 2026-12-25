@@ -64,6 +64,7 @@ import java.net.SocketException
 import java.net.URI
 import java.net.UnknownHostException
 import java.time.Duration
+import java.security.MessageDigest
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
@@ -643,18 +644,29 @@ class DownloadService : Service() {
     private fun onDataSyncWindowEnded() {
         Log.w(TAG, "onTimeout(): the dataSync window is used up, parking the queue")
         fgsTimedOut = true
-        synchronized(active) {
-            active.values.toList().forEach { it.cancel() }
-            active.clear()
+        val jobs = synchronized(active) { active.values.toList() }
+        val ids = synchronized(active) { active.keys.toList() }
+        // execute() is blocking and does not observe coroutine cancellation by itself.
+        // Close every owned socket before cancelling its worker, then wait briefly for
+        // writers to unwind before exposing the same file to a future service instance.
+        ids.forEach(::cancelDownloadCalls)
+        jobs.forEach { it.cancel() }
+        scope.launch {
+            withTimeoutOrNull(2_500L) { jobs.joinAll() }
+            DownloadStore.current(this@DownloadService)
+                .filter { it.state == DownloadStore.STATE_DOWNLOADING }
+                .forEach {
+                    DownloadStore.updateState(this@DownloadService, it.id, DownloadStore.STATE_QUEUED)
+                }
+            DownloadStore.flush(this@DownloadService)
+            DownloadResume.sync(
+                this@DownloadService,
+                hasUnfinishedDownloads(DownloadStore.current(this@DownloadService)),
+            )
+            releaseWakeLock()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
         }
-        DownloadStore.current(this)
-            .filter { it.state == DownloadStore.STATE_DOWNLOADING }
-            .forEach { DownloadStore.updateState(this, it.id, DownloadStore.STATE_QUEUED) }
-        DownloadStore.flush(this)
-        DownloadResume.sync(this, hasUnfinishedDownloads(DownloadStore.current(this)))
-        releaseWakeLock()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -1522,6 +1534,16 @@ class DownloadService : Service() {
             if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
             val decision = resumeDecision(startOffset, response.code)
             if (decision == ResumeAction.ERROR) throw httpFailure(response.code)
+            if (response.code == 206) {
+                val contentRange = parseContentRange(response.header("Content-Range"))
+                if (!isExpectedContentRange(contentRange, startOffset, expectedEnd = null)) {
+                    throw IOException("Invalid Content-Range for resume at byte $startOffset")
+                }
+                val responseLength = response.body?.contentLength() ?: -1L
+                if (responseLength >= 0L && responseLength != contentRange!!.length) {
+                    throw IOException("Content-Length does not match Content-Range")
+                }
+            }
 
             if (decision == ResumeAction.RESTART_FROM_ZERO) {
                 logWarning("DownloadService", "Server ignored Range, restarting from 0")
@@ -1641,12 +1663,18 @@ class DownloadService : Service() {
                     mediaSequence = trimmed.substringAfter(":").toLongOrNull() ?: 0
 
                 trimmed.startsWith("#EXT-X-KEY") -> {
-                    if (!trimmed.contains("METHOD=AES-128")) {
-                        throw IOException(getString(R.string.download_unsupported))
+                    val method = Regex("METHOD=([^,]+)").find(trimmed)
+                        ?.groupValues?.get(1)?.trim()?.trim('"')
+                    when (method) {
+                        "NONE" -> currentKey = null
+                        "AES-128" -> {
+                            val keyUri = Regex("URI=\\"([^\\"]+)\\"").find(trimmed)?.groupValues?.get(1)
+                                ?: throw IOException(getString(R.string.download_unsupported))
+                            val iv = Regex("IV=0[xX]([0-9a-fA-F]+)").find(trimmed)?.groupValues?.get(1) ?: ""
+                            currentKey = absolute(mediaPlaylistUrl, keyUri) to iv
+                        }
+                        else -> throw IOException(getString(R.string.download_unsupported))
                     }
-                    val keyUri = Regex("URI=\"([^\"]+)\"").find(trimmed)?.groupValues?.get(1) ?: ""
-                    val iv = Regex("IV=0[xX]([0-9a-fA-F]+)").find(trimmed)?.groupValues?.get(1) ?: ""
-                    currentKey = absolute(mediaPlaylistUrl, keyUri) to iv
                 }
 
                 trimmed.isNotEmpty() && !trimmed.startsWith("#") ->
@@ -1663,7 +1691,14 @@ class DownloadService : Service() {
 
         // The playlist is the resume identity. A segment number only means something
         // inside the playlist it was counted in.
-        val playlistKey = hlsPlaylistKey(mediaSequence, segments.map { it.url })
+        val playlistKey = hlsPlaylistKey(
+            mediaSequence = mediaSequence,
+            segmentUrls = segments.map { it.url },
+            keyDescriptors = segments.map { segment ->
+                "${segment.key?.first.orEmpty()}|${segment.key?.second.orEmpty()}"
+            },
+            initUrl = initUrl,
+        )
         val samePlaylist = record.hlsPlaylistKey.isBlank() || record.hlsPlaylistKey == playlistKey
         DownloadStore.update(this, id) { d ->
             d.copy(fileUri = uri, hlsTotal = segments.size, hlsPlaylistKey = playlistKey)
@@ -1998,14 +2033,9 @@ class DownloadService : Service() {
             runDownloadCall(record.id, client, request) { response ->
                 if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
                 if (response.code == 206) {
-                    val total = response.header("Content-Range")
-                        ?.substringAfterLast('/')
-                        ?.trim()
-                        ?.toLongOrNull()
-                        ?: -1L
-                    val acceptRanges = response.header("Accept-Ranges")
-                        ?.contains("bytes", ignoreCase = true) == true
-                    RangeProbe(supported = acceptRanges && total > 0L, total = total)
+                    val parsed = parseContentRange(response.header("Content-Range"))
+                    val validProbe = isExpectedContentRange(parsed, 0L, 0L) && parsed!!.total > 0L
+                    RangeProbe(supported = validProbe, total = parsed?.total ?: -1L)
                 } else {
                     val total = response.body?.contentLength() ?: -1L
                     RangeProbe(supported = false, total = total)
@@ -2032,7 +2062,15 @@ class DownloadService : Service() {
         runDownloadCall(record.id, client, requestForRange(record, range)) { response ->
             if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
             if (response.code != 206) throw IOException("Range not honoured: HTTP ${response.code}")
+            val parsed = parseContentRange(response.header("Content-Range"))
+            if (!isExpectedContentRange(parsed, range.start, range.end)) {
+                throw IOException("Server returned a different byte range than requested")
+            }
             val body = response.body ?: throw IOException("Empty body")
+            val responseLength = body.contentLength()
+            if (responseLength >= 0L && responseLength != range.length) {
+                throw IOException("Content-Length does not match requested range")
+            }
             var written = 0L
             body.byteStream().use { input ->
                 file.outputStream().use { output ->
@@ -2585,6 +2623,33 @@ internal fun resumeDecision(startOffset: Long, responseCode: Int): ResumeAction 
         startOffset > 0L && responseCode == 200 -> ResumeAction.RESTART_FROM_ZERO
         else -> ResumeAction.ERROR
     }
+}
+
+internal data class ContentRange(val start: Long, val end: Long, val total: Long) {
+    val length: Long get() = end - start + 1L
+}
+
+internal fun parseContentRange(header: String?): ContentRange? {
+    if (header.isNullOrBlank()) return null
+    val match = Regex("^bytes\\s+(\\d+)-(\\d+)/(\\d+)$", RegexOption.IGNORE_CASE)
+        .matchEntire(header.trim()) ?: return null
+    val start = match.groupValues[1].toLongOrNull() ?: return null
+    val end = match.groupValues[2].toLongOrNull() ?: return null
+    val total = match.groupValues[3].toLongOrNull() ?: return null
+    if (end < start || total <= end) return null
+    return ContentRange(start, end, total)
+}
+
+internal fun isExpectedContentRange(
+    actual: ContentRange?,
+    expectedStart: Long,
+    expectedEnd: Long? = null,
+    expectedTotal: Long? = null,
+): Boolean {
+    if (actual == null || actual.start != expectedStart) return false
+    if (expectedEnd != null && actual.end != expectedEnd) return false
+    if (expectedTotal != null && actual.total != expectedTotal) return false
+    return actual.end < actual.total
 }
 
 /** True when a failed attempt left more on disk than the previous failure did. */
@@ -3175,10 +3240,24 @@ internal fun isServerOverload(code: Int): Boolean = code == 502 || code == 503 |
  * and last segment. A resume point measured in one playlist cannot be applied to
  * another, so the two keys are compared before any segment index is trusted.
  */
-internal fun hlsPlaylistKey(mediaSequence: Long, segmentUrls: List<String>): String {
+internal fun hlsPlaylistKey(
+    mediaSequence: Long,
+    segmentUrls: List<String>,
+    keyDescriptors: List<String> = emptyList(),
+    initUrl: String? = null,
+): String {
     if (segmentUrls.isEmpty()) return ""
-    return "$mediaSequence|${segmentUrls.size}|" +
-        "${segmentUrls.first().hashCode()}|${segmentUrls.last().hashCode()}"
+    val canonical = buildString {
+        append("sequence=").append(mediaSequence).append('\n')
+        append("init=").append(initUrl.orEmpty()).append('\n')
+        segmentUrls.forEachIndexed { index, url ->
+            append(index).append('|').append(url).append('|')
+            append(keyDescriptors.getOrNull(index).orEmpty()).append('\n')
+        }
+    }
+    return MessageDigest.getInstance("SHA-256")
+        .digest(canonical.toByteArray(Charsets.UTF_8))
+        .joinToString("") { byte -> "%02x".format(byte) }
 }
 
 internal fun serverOverloadBackoffDelaySeconds(attempt: Int): Int = when (attempt) {
