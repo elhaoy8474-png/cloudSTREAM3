@@ -65,7 +65,6 @@ import java.net.SocketException
 import java.net.URI
 import java.net.UnknownHostException
 import java.time.Duration
-import java.security.MessageDigest
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
@@ -2607,52 +2606,6 @@ class DownloadService : Service() {
     }
 }
 
-enum class ResumeAction {
-    APPEND,
-    RESTART_FROM_ZERO,
-    ERROR
-}
-
-/**
- * Pure helper for deciding how to resume or start a direct download based on the
- * initial file offset and the server's HTTP response code.
- */
-internal fun resumeDecision(startOffset: Long, responseCode: Int): ResumeAction {
-    if (startOffset < 0L) return ResumeAction.ERROR
-    return when {
-        startOffset == 0L && (responseCode == 200 || responseCode == 206) -> ResumeAction.APPEND
-        startOffset > 0L && responseCode == 206 -> ResumeAction.APPEND
-        startOffset > 0L && responseCode == 200 -> ResumeAction.RESTART_FROM_ZERO
-        else -> ResumeAction.ERROR
-    }
-}
-
-internal data class ContentRange(val start: Long, val end: Long, val total: Long) {
-    val length: Long get() = end - start + 1L
-}
-
-internal fun parseContentRange(header: String?): ContentRange? {
-    if (header.isNullOrBlank()) return null
-    val match = Regex("^bytes\\s+(\\d+)-(\\d+)/(\\d+)$", RegexOption.IGNORE_CASE)
-        .matchEntire(header.trim()) ?: return null
-    val start = match.groupValues[1].toLongOrNull() ?: return null
-    val end = match.groupValues[2].toLongOrNull() ?: return null
-    val total = match.groupValues[3].toLongOrNull() ?: return null
-    if (end < start || total <= end) return null
-    return ContentRange(start, end, total)
-}
-
-internal fun isExpectedContentRange(
-    actual: ContentRange?,
-    expectedStart: Long,
-    expectedEnd: Long? = null,
-    expectedTotal: Long? = null,
-): Boolean {
-    if (actual == null || actual.start != expectedStart) return false
-    if (expectedEnd != null && actual.end != expectedEnd) return false
-    if (expectedTotal != null && actual.total != expectedTotal) return false
-    return actual.end < actual.total
-}
 
 /** True when a failed attempt left more on disk than the previous failure did. */
 internal fun downloadAdvanced(lastBytes: Long, lastSegment: Int, bytes: Long, segment: Int): Boolean =
@@ -3242,25 +3195,6 @@ internal fun isServerOverload(code: Int): Boolean = code == 502 || code == 503 |
  * and last segment. A resume point measured in one playlist cannot be applied to
  * another, so the two keys are compared before any segment index is trusted.
  */
-internal fun hlsPlaylistKey(
-    mediaSequence: Long,
-    segmentUrls: List<String>,
-    keyDescriptors: List<String> = emptyList(),
-    initUrl: String? = null,
-): String {
-    if (segmentUrls.isEmpty()) return ""
-    val canonical = buildString {
-        append("sequence=").append(mediaSequence).append('\n')
-        append("init=").append(initUrl.orEmpty()).append('\n')
-        segmentUrls.forEachIndexed { index, url ->
-            append(index).append('|').append(url).append('|')
-            append(keyDescriptors.getOrNull(index).orEmpty()).append('\n')
-        }
-    }
-    return MessageDigest.getInstance("SHA-256")
-        .digest(canonical.toByteArray(Charsets.UTF_8))
-        .joinToString("") { byte -> "%02x".format(byte) }
-}
 
 internal fun serverOverloadBackoffDelaySeconds(attempt: Int): Int = when (attempt) {
     1 -> 5
