@@ -207,8 +207,11 @@ object DownloadStore {
 
     private val debouncer = Debouncer(delayMs = 2_000L, maxDelayMs = 2_000L, scope = scope) {
         val list = _entries.value.orEmpty()
+        // Same gate as publish(): a debounced snapshot must not land on top of a newer
+        // one that was written while it waited.
+        val ticket = writes.ticket()
         appContext?.let { ctx ->
-            ctx.setKey(STORE_KEY, list)
+            writes.write(ticket) { ctx.setKey(STORE_KEY, list) }
         }
     }
 
