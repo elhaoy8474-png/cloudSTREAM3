@@ -1453,6 +1453,11 @@ private fun itemStatusLine(download: Download): String {
             stringResource(R.string.download_done) + "  •  " + size
         }
         DownloadStore.STATE_DOWNLOADING -> {
+            // Nothing has arrived yet: say so instead of printing "0%", which reads as a
+            // download that is running and going nowhere.
+            if (download.receivedBytes <= 0L && download.hlsSegment <= 0) {
+                return stringResource(R.string.download_starting)
+            }
             val fraction = download.progressFraction
             // What the bar is filling against, so a download that is nearly
             // done can be told from one that has barely started.

@@ -85,6 +85,12 @@ object DownloadStore {
         val subUrl: String? = null,
         val subtitleUri: String? = null,
         val state: String = STATE_QUEUED,
+        /**
+         * The phase the download is in right now: refresh, playlist, segments, transfer.
+         * Written so that a download that goes quiet names the wait it died in, in the
+         * log and in the message the watchdog leaves behind.
+         */
+        val stage: String = "",
         val receivedBytes: Long = 0,
         val totalBytes: Long = 0,
         /** Where an interrupted HLS download continues from. */

@@ -49,6 +49,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Dispatcher
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.OkHttpClient
@@ -128,6 +130,17 @@ class DownloadService : Service() {
          */
         private const val NO_PROGRESS_DEADLINE_MS = 10L * 60L * 1_000L
 
+        /** How often the watchdog looks at the downloads that are supposed to be running. */
+        private const val WATCHDOG_INTERVAL_MS = 15_000L
+        /** A download that has written nothing at all in this long is stuck, not slow. */
+        private const val FIRST_BYTE_DEADLINE_MS = 90_000L
+        /** A download with bytes that has not advanced in this long is stuck. */
+        private const val STALL_DEADLINE_MS = 5L * 60L * 1_000L
+        /** How many times a stuck download is pulled back into the queue before it fails. */
+        private const val STALL_STRIKES_LIMIT = 3
+        /** Wall-clock bound on one provider or storage call. */
+        private const val EXTERNAL_CALL_DEADLINE_MS = 45_000L
+
         /**
          * Overload strikes before a download asks for a different mirror, and before it
          * stops being retried at all. A 502 is the host's mood, not a broken file, so the
@@ -190,6 +203,8 @@ class DownloadService : Service() {
      * believed the download had stopped. Pause closes these calls, and only these.
      */
     private val downloadCalls = DownloadCalls()
+    /** How many times the watchdog has pulled a stuck download back into the queue. */
+    private val stallStrikes = HashMap<String, Int>()
     private lateinit var notifications: NotificationManager
     private var lastNotificationAt = 0L
     private var lastNotificationSignature: String? = null
@@ -260,6 +275,115 @@ class DownloadService : Service() {
             pumpQueued = true
         }
         handler.postDelayed({ runCoalescedPump() }, PUMP_DEBOUNCE_MS)
+    }
+
+    /**
+     * Looks at the downloads that are supposed to be running and does something about the
+     * ones that are not. Everything else in this service only recovers from an exception;
+     * a call that opens and then says nothing never throws, so nothing noticed it and the
+     * item sat at zero bytes for ever. This is that missing piece.
+     */
+    private val watchdog = object : Runnable {
+        override fun run() {
+            runWatchdog()
+            pumpHandler?.postDelayed(this, WATCHDOG_INTERVAL_MS)
+        }
+    }
+
+    private fun startWatchdog() {
+        val handler = pumpHandler ?: return
+        handler.removeCallbacks(watchdog)
+        handler.postDelayed(watchdog, WATCHDOG_INTERVAL_MS)
+    }
+
+    private fun runWatchdog() {
+        val now = System.currentTimeMillis()
+        val running = DownloadStore.current(this).filter { it.state == DownloadStore.STATE_DOWNLOADING }
+        if (running.isEmpty()) return
+        for (record in running) {
+            val job = synchronized(active) { active[record.id] }
+            val verdict = watchdogVerdict(
+                receivedBytes = record.receivedBytes,
+                hlsSegment = record.hlsSegment,
+                lastProgressAt = record.lastProgressAt,
+                now = now,
+                hasLiveJob = job != null && !job.isCompleted,
+                firstByteDeadlineMs = FIRST_BYTE_DEADLINE_MS,
+                stallDeadlineMs = STALL_DEADLINE_MS,
+            )
+            if (verdict == WatchdogVerdict.OK) continue
+            val quietFor = now - (if (record.lastProgressAt > 0L) record.lastProgressAt else now)
+            val where = record.stage.ifBlank { "unknown" }
+            if (verdict == WatchdogVerdict.NO_JOB) {
+                Log.w(TAG, "watchdog: id=${record.id} is marked running with no live job, re-queueing")
+                DownloadStore.updateState(this, record.id, DownloadStore.STATE_QUEUED)
+                requestPump()
+                continue
+            }
+
+            val strikes = synchronized(active) {
+                val count = (stallStrikes[record.id] ?: 0) + 1
+                stallStrikes[record.id] = count
+                count
+            }
+            Log.w(
+                TAG,
+                "watchdog: id=${record.id} stuck in stage=$where for ${quietFor / 1_000}s, " +
+                    "bytes=${record.receivedBytes}, strike=$strikes",
+            )
+            cancelDownloadCalls(record.id)
+            job?.cancel()
+            if (strikes >= STALL_STRIKES_LIMIT) {
+                DownloadStore.updateState(
+                    this,
+                    record.id,
+                    DownloadStore.STATE_FAILED,
+                    getString(R.string.download_error_stalled),
+                    DownloadStore.FAILURE_TIMEOUT,
+                )
+                // A call that will not return must not keep the slot for ever: the record
+                // is failed now, so only an explicit retry can start it again.
+                synchronized(active) { active.remove(record.id) }
+                Log.w(TAG, "watchdog: id=${record.id} failed in stage=$where after $strikes strikes")
+                updateNotification()
+            } else {
+                parkForRetry(record.id, "stall")
+            }
+        }
+    }
+
+    /**
+     * Runs a blocking call on a worker and stops waiting after [timeoutMs]. A binder call
+     * to a wedged storage provider, or an extension that blocks its own thread inside a
+     * suspending call, cannot hold the download open for ever: we give up on it and fail
+     * with a reason instead of sitting at zero bytes.
+     */
+    private suspend fun <T> bounded(
+        what: String,
+        timeoutMs: Long = EXTERNAL_CALL_DEADLINE_MS,
+        block: () -> T,
+    ): T? {
+        val result = withTimeoutOrNull(timeoutMs) { withContext(Dispatchers.IO) { block() } }
+        if (result == null) {
+            Log.w(TAG, "bounded: $what did not answer within ${timeoutMs / 1_000}s, giving up on it")
+        }
+        return result
+    }
+
+    /** [refreshLink] with a wall-clock bound: a provider that never answers is abandoned. */
+    private suspend fun refreshLinkBounded(id: String): LinkRefresh {
+        val result = withTimeoutOrNull(EXTERNAL_CALL_DEADLINE_MS) { refreshLink(id) }
+        if (result == null) {
+            Log.w(TAG, "refreshLinkBounded(): provider did not answer for id=$id, keeping the stored link")
+            return LinkRefresh.FAILED
+        }
+        return result
+    }
+
+    /** Records the phase a download is in, so a stall names its own wait. */
+    private fun markStage(id: String, stage: String) {
+        Log.d(TAG, "stage: id=$id -> $stage")
+        DownloadStore.update(this, id) { if (it.stage == stage) it else it.copy(stage = stage) }
     }
 
     private fun runCoalescedPump() {
@@ -382,6 +506,7 @@ class DownloadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Every entry point must promote the service to foreground fast.
         promote()
+        startWatchdog()
         val id = intent?.getStringExtra(EXTRA_ID)
         Log.d(TAG, "onStartCommand action=${intent?.action}, id=$id")
         when (intent?.action) {
@@ -626,6 +751,11 @@ class DownloadService : Service() {
                             retryAt = 0L,
                             failureKind = null,
                             error = null,
+                            // The watchdog measures the quiet from here: without this a
+                            // record last touched hours ago would be judged stuck the
+                            // moment it starts.
+                            lastProgressAt = System.currentTimeMillis(),
+                            stage = "starting",
                         )
                     }
                     active[download.id] = scope.launch {
@@ -765,7 +895,8 @@ class DownloadService : Service() {
         if (!record.data.isNullOrBlank() &&
             (record.linkRefreshedAt == 0L || linkAge > LINK_MAX_AGE_MS)
         ) {
-            refreshLink(id)
+            markStage(id, "refresh")
+            refreshLinkBounded(id)
         }
 
         while (true) {
@@ -806,7 +937,7 @@ class DownloadService : Service() {
                 // to add the episode again.
                 Log.w(TAG, "runDownload(): link expired for id=$id (HTTP ${e.code})")
                 val refreshed = if (refreshes < MAX_LINK_REFRESHES) {
-                    refreshLink(id)
+                    refreshLinkBounded(id)
                 } else {
                     LinkRefresh.FAILED
                 }
@@ -835,7 +966,7 @@ class DownloadService : Service() {
                     fullRestarts++
                     Log.w(TAG, "runDownload(): link dead for id=$id, restarting from zero ($fullRestarts)")
                     resetForRestart(id)
-                    refreshLink(id)
+                    refreshLinkBounded(id)
                     attempt = 0
                     refreshes = 0
                     lastReceivedBytes = 0L
@@ -914,7 +1045,7 @@ class DownloadService : Service() {
                 // player walks its mirror list. refreshLink keeps the partial file only
                 // when the new link serves the same container.
                 val refreshed = if (strikes >= OVERLOAD_STRIKES_BEFORE_MIRROR) {
-                    refreshLink(id)
+                    refreshLinkBounded(id)
                 } else {
                     LinkRefresh.FAILED
                 }
@@ -968,7 +1099,7 @@ class DownloadService : Service() {
                     // bar: an error he can act on beats a silent wait.
                     if (hasInternet() && stalledFor > NO_PROGRESS_DEADLINE_MS) {
                         Log.w(TAG, "runDownload(): no progress for ${stalledFor / 1_000}s on id=$id")
-                        if (refreshLink(id) == LinkRefresh.REFRESHED) {
+                        if (refreshLinkBounded(id) == LinkRefresh.REFRESHED) {
                             DownloadStore.update(this, id) {
                                 it.copy(lastProgressAt = System.currentTimeMillis())
                             }
@@ -978,7 +1109,7 @@ class DownloadService : Service() {
                             fullRestarts++
                             Log.w(TAG, "runDownload(): stalled for good on id=$id, restarting from zero ($fullRestarts)")
                             resetForRestart(id)
-                            refreshLink(id)
+                            refreshLinkBounded(id)
                             attempt = 0
                             refreshes = 0
                             lastReceivedBytes = 0L
@@ -1018,7 +1149,7 @@ class DownloadService : Service() {
                         fullRestarts++
                         Log.w(TAG, "runDownload(): restarting id=$id from zero (full restart $fullRestarts)", t)
                         resetForRestart(id)
-                        refreshLink(id)
+                        refreshLinkBounded(id)
                         attempt = 0
                         refreshes = 0
                         lastReceivedBytes = 0L
@@ -1056,12 +1187,16 @@ class DownloadService : Service() {
         t is ServerOverloadException -> DownloadStore.FAILURE_SERVER
         t is NotEnoughSpaceException -> DownloadStore.FAILURE_SPACE
         t is TargetFileException -> DownloadStore.FAILURE_STORAGE
+        t is StorageTimeoutException -> DownloadStore.FAILURE_STORAGE
         isCancelledError(t) -> DownloadStore.FAILURE_CANCELLED
         isStorageError(t) -> DownloadStore.FAILURE_STORAGE
         isTimeoutError(t) -> DownloadStore.FAILURE_TIMEOUT
         isNetworkError(t) -> DownloadStore.FAILURE_NETWORK
         else -> DownloadStore.FAILURE_OTHER
     }
+
+    /** A storage call that never answered. Not retried against the same place. */
+    internal class StorageTimeoutException(what: String) : IOException("Storage did not answer: $what")
 
     internal class ServerOverloadException(val code: Int) : IOException("Server overloaded (HTTP $code)")
 
@@ -1136,7 +1271,10 @@ class DownloadService : Service() {
         HostBreaker.succeed(host)
         // A file that is moving is not being refused by its server, so the next 502
         // starts the strike count again.
-        synchronized(active) { overloadStrikes.remove(id) }
+        synchronized(active) {
+            overloadStrikes.remove(id)
+            stallStrikes.remove(id)
+        }
     }
 
     /** True when the active network claims internet access at all. */
@@ -1269,8 +1407,12 @@ class DownloadService : Service() {
     private suspend fun downloadDirect(id: String, job: Job?) {
         val record = DownloadStore.find(this, id) ?: return
         val resume = record.receivedBytes > 0
-        val target = DownloadLocations.ensureTarget(this, record, fresh = !resume)
+        markStage(id, "storage")
+        val target = bounded("ensureTarget") {
+            DownloadLocations.ensureTarget(this, record, fresh = !resume)
+        } ?: throw StorageTimeoutException("ensureTarget")
         var uri = target.uri ?: throw TargetFileException(target.failure)
+        markStage(id, "transfer")
         var startOffset = if (resume) DownloadLocations.fileLength(this, uri) else 0L
 
         val client = clientFor(record)
@@ -1421,9 +1563,13 @@ class DownloadService : Service() {
     private suspend fun downloadHls(id: String, job: Job?) {
         val record = DownloadStore.find(this, id) ?: return
         val resume = record.hlsSegment > 0 || record.hlsInitWritten
-        val target = DownloadLocations.ensureTarget(this, record, fresh = !resume)
+        markStage(id, "storage")
+        val target = bounded("ensureTarget") {
+            DownloadLocations.ensureTarget(this, record, fresh = !resume)
+        } ?: throw StorageTimeoutException("ensureTarget")
         val uri = target.uri ?: throw TargetFileException(target.failure)
 
+        markStage(id, "playlist")
         val playlistUrl = record.linkUrl
         var text = fetchText(playlistUrl, record)
         var mediaPlaylistUrl = playlistUrl
@@ -1533,6 +1679,7 @@ class DownloadService : Service() {
         // is no window to wait for: fetchers keep filling the lookahead while
         // the appender writes, so the network stays busy through an append and
         // the append never waits for a segment that is still in flight.
+        markStage(id, "segments")
         val concurrency = segmentConcurrency(AppPrefs.downloadSegmentConcurrency(this))
         val tempDir = segmentTempDir(id)
         tempDir.deleteRecursively()
@@ -2989,6 +3136,31 @@ internal fun serverOverloadErrorMessage(code: Int): String =
  * app's base client shares one dispatcher, and closing it would kill the other
  * download and the video he is watching. Cancelling the calls by id cannot.
  */
+/** What the watchdog decides about one download that is supposed to be running. */
+internal enum class WatchdogVerdict { OK, NO_JOB, STUCK }
+
+/**
+ * A download that has written nothing for [firstByteDeadlineMs], or has stopped advancing
+ * for [stallDeadlineMs], is stuck. If no live job is behind the record it only needs to go
+ * back in the queue; if a job is there and silent, it has to be pulled out.
+ */
+internal fun watchdogVerdict(
+    receivedBytes: Long,
+    hlsSegment: Int,
+    lastProgressAt: Long,
+    now: Long,
+    hasLiveJob: Boolean,
+    firstByteDeadlineMs: Long = 90_000L,
+    stallDeadlineMs: Long = 5L * 60L * 1_000L,
+): WatchdogVerdict {
+    val since = if (lastProgressAt > 0L) lastProgressAt else now
+    val quietFor = now - since
+    val nothingYet = receivedBytes <= 0L && hlsSegment <= 0
+    val deadline = if (nothingYet) firstByteDeadlineMs else stallDeadlineMs
+    if (quietFor < deadline) return WatchdogVerdict.OK
+    return if (hasLiveJob) WatchdogVerdict.STUCK else WatchdogVerdict.NO_JOB
+}
+
 internal class DownloadCalls {
     /** One open call: the handle is what untrack needs, the lambda is how it closes. */
     class Handle internal constructor(internal val close: () -> Unit)
