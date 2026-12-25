@@ -2,6 +2,9 @@ package com.kodastream.app.engine
 
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 enum class ProviderHealthState {
     HEALTHY,
@@ -45,6 +48,8 @@ object ProviderHealthMonitor {
     }
 
     private val providers = ConcurrentHashMap<String, MutableHealth>()
+    private val _snapshots = MutableStateFlow<Map<String, ProviderHealthSnapshot>>(emptyMap())
+    val snapshots: StateFlow<Map<String, ProviderHealthSnapshot>> = _snapshots.asStateFlow()
 
     fun recordSuccess(providerName: String, latencyMs: Long, nowMs: Long = System.currentTimeMillis()) {
         if (providerName.isBlank()) return
@@ -59,6 +64,7 @@ object ProviderHealthMonitor {
             state.lastError = null
             addOutcome(state, success = true)
         }
+        publish(providerName)
     }
 
     fun recordFailure(providerName: String, message: String, nowMs: Long = System.currentTimeMillis()) {
@@ -71,6 +77,7 @@ object ProviderHealthMonitor {
             state.lastError = message.take(160)
             addOutcome(state, success = false)
         }
+        publish(providerName)
     }
 
     fun health(providerName: String): ProviderHealthSnapshot? =
@@ -105,6 +112,12 @@ object ProviderHealthMonitor {
 
     fun reset() {
         providers.clear()
+        _snapshots.value = emptyMap()
+    }
+
+    private fun publish(providerName: String) {
+        val snapshot = health(providerName) ?: return
+        _snapshots.value = _snapshots.value.toMutableMap().apply { put(providerName, snapshot) }
     }
 
     private fun addOutcome(state: MutableHealth, success: Boolean) {
