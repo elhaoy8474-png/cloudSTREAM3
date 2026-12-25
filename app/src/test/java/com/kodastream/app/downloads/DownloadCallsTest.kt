@@ -4,14 +4,10 @@ import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.Response
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
-import okio.Timeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -39,59 +35,44 @@ class DownloadCallsTest {
         server.shutdown()
     }
 
-    private class FakeCall : Call {
-        var cancelled = false
-        override fun request(): Request = Request.Builder().url("https://example.com/").build()
-        override fun execute(): Response = throw UnsupportedOperationException()
-        override fun enqueue(responseCallback: Callback) = throw UnsupportedOperationException()
-        override fun cancel() {
-            cancelled = true
-        }
-        override fun isExecuted(): Boolean = false
-        override fun isCanceled(): Boolean = cancelled
-        override fun timeout(): Timeout = Timeout.NONE
-        override fun clone(): Call = FakeCall()
-    }
-
     @Test
     fun cancellingOneDownloadLeavesTheOthersAlone() {
         val calls = DownloadCalls()
-        val a = FakeCall()
-        val b = FakeCall()
-        calls.track("a", a)
-        calls.track("b", b)
+        var aClosed = false
+        var bClosed = false
+        calls.track("a") { aClosed = true }
+        calls.track("b") { bClosed = true }
 
         calls.cancel("a")
 
-        assertTrue(a.cancelled)
-        assertFalse(b.cancelled)
+        assertTrue(aClosed)
+        assertFalse(bClosed)
         assertEquals(1, calls.openCount("b"))
     }
 
     @Test
     fun cancellingADownloadClosesEveryCallItOwns() {
         val calls = DownloadCalls()
-        val first = FakeCall()
-        val second = FakeCall()
-        val other = FakeCall()
-        calls.track("a", first)
-        calls.track("a", second)
-        calls.track("b", other)
+        var first = false
+        var second = false
+        var other = false
+        calls.track("a") { first = true }
+        calls.track("a") { second = true }
+        calls.track("b") { other = true }
 
         calls.cancel("a")
 
-        assertTrue(first.cancelled)
-        assertTrue(second.cancelled)
-        assertFalse(other.cancelled)
+        assertTrue(first)
+        assertTrue(second)
+        assertFalse(other)
         assertEquals(0, calls.openCount("a"))
     }
 
     @Test
     fun anUntrackedCallIsForgotten() {
         val calls = DownloadCalls()
-        val call = FakeCall()
-        calls.track("a", call)
-        calls.untrack("a", call)
+        val handle = calls.track("a") { }
+        calls.untrack("a", handle)
         assertEquals(0, calls.openCount("a"))
     }
 
@@ -118,17 +99,21 @@ class DownloadCallsTest {
         val bothStarted = CountDownLatch(2)
         var keptError: Throwable? = null
         var cancelledError: Throwable? = null
+        var keptBytes = 0
 
         fun run(id: String) {
             val call = client.newCall(Request.Builder().url(server.url("/$id")).build())
-            calls.track(id, call)
+            val handle = calls.track(id) { call.cancel() }
             bothStarted.countDown()
             try {
-                call.execute().use { response -> response.body!!.bytes().size }
+                call.execute().use { response ->
+                    val read = response.body!!.bytes().size
+                    if (id == "kept") keptBytes = read
+                }
             } catch (t: Throwable) {
                 if (id == "kept") keptError = t else cancelledError = t
             } finally {
-                calls.untrack(id, call)
+                calls.untrack(id, handle)
             }
         }
 
@@ -149,5 +134,6 @@ class DownloadCallsTest {
 
         assertTrue("the cancelled transfer should have failed", cancelledError is IOException)
         assertTrue("the untouched transfer should not have failed: $keptError", keptError == null)
+        assertEquals(payload.length, keptBytes)
     }
 }

@@ -51,7 +51,6 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.Dispatcher
 import okhttp3.Headers.Companion.toHeaders
-import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.EOFException
@@ -329,11 +328,11 @@ class DownloadService : Service() {
         block: (okhttp3.Response) -> T,
     ): T {
         val call = client.newCall(request)
-        downloadCalls.track(id, call)
+        val handle = downloadCalls.track(id) { call.cancel() }
         try {
             return call.execute().use(block)
         } finally {
-            downloadCalls.untrack(id, call)
+            downloadCalls.untrack(id, handle)
         }
     }
 
@@ -2991,16 +2990,21 @@ internal fun serverOverloadErrorMessage(code: Int): String =
  * download and the video he is watching. Cancelling the calls by id cannot.
  */
 internal class DownloadCalls {
-    private val calls = HashMap<String, MutableList<Call>>()
+    /** One open call: the handle is what untrack needs, the lambda is how it closes. */
+    class Handle internal constructor(internal val close: () -> Unit)
 
-    fun track(id: String, call: Call) {
-        synchronized(this) { calls.getOrPut(id) { mutableListOf() }.add(call) }
+    private val calls = HashMap<String, MutableList<Handle>>()
+
+    fun track(id: String, close: () -> Unit): Handle {
+        val handle = Handle(close)
+        synchronized(this) { calls.getOrPut(id) { mutableListOf() }.add(handle) }
+        return handle
     }
 
-    fun untrack(id: String, call: Call) {
+    fun untrack(id: String, handle: Handle) {
         synchronized(this) {
             val list = calls[id] ?: return
-            list.removeAll { it === call }
+            list.removeAll { it === handle }
             if (list.isEmpty()) calls.remove(id)
         }
     }
@@ -3008,7 +3012,7 @@ internal class DownloadCalls {
     /** Closes exactly this download's calls, and leaves every other one running. */
     fun cancel(id: String) {
         val open = synchronized(this) { calls.remove(id) } ?: return
-        open.forEach { call -> runCatching { call.cancel() } }
+        open.forEach { handle -> runCatching { handle.close() } }
     }
 
     /** How many calls this download has open; used by the tests. */
