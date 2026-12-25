@@ -205,6 +205,10 @@ object DownloadStore {
     @Volatile
     private var loaded = false
 
+    /** Why the last enqueue was refused, so the screen can say it instead of doing nothing. */
+    @Volatile
+    var lastEnqueueRejection: String? = null
+
     @Volatile
     private var appContext: Context? = null
 
@@ -245,7 +249,17 @@ object DownloadStore {
     /** False when this id is already in the list; nothing is overwritten. */
     fun enqueue(context: Context, download: Download): Boolean {
         synchronized(this) {
-            if (current(context).any { it.id == download.id }) return false
+            val existing = current(context)
+            if (existing.any { it.id == download.id }) return false
+            if (existing.size >= MAX_ENTRIES) {
+                // Taking the list down to MAX_ENTRIES silently dropped the oldest record
+                // while its file stayed on disk: a file the app could no longer see, play
+                // or delete. Refuse the new one and say why instead.
+                lastEnqueueRejection = context.getString(com.kodastream.app.R.string.downloads_list_full)
+                android.util.Log.w("DownloadStore", "enqueue(): the list is full ($MAX_ENTRIES), refusing ${download.id}")
+                return false
+            }
+            lastEnqueueRejection = null
             // The provider minted this link a moment ago, when he tapped download. Without
             // the stamp the service treated it as ancient, asked the provider for a fresh
             // one before the first byte, and sat at 0 bytes while that call ran.
@@ -254,7 +268,7 @@ object DownloadStore {
             } else {
                 download
             }
-            publish(context, (listOf(stamped) + current(context)).take(MAX_ENTRIES))
+            publish(context, listOf(stamped) + existing)
             return true
         }
     }

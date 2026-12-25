@@ -412,6 +412,7 @@
     <string name="downloads_delete_confirm_text">The files will be removed from storage.</string>
     <string name="downloads_clear_selection">Cancel selection</string>
     <string name="downloads_delete_confirm_bulk">Delete %1$s files, %2$s? The files will be removed from storage and this cannot be undone.</string>
+    <string name="downloads_list_full">The download list is full (500 items). Delete something and try again.</string>
     <string name="download_starting">Starting…</string>
     <string name="downloads_trash_title">Trash</string>
     <string name="downloads_trash_summary">%1$s files · %2$s · kept for 7 days</string>

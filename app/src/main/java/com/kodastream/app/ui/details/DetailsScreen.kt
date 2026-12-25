@@ -586,7 +586,14 @@ private fun DetailsContent(
                 createdAt = System.currentTimeMillis(),
             ),
         )
-        if (queued) DownloadService.ensure(context)
+        if (queued) {
+            DownloadService.ensure(context)
+        } else {
+            // A refused enqueue must say why instead of doing nothing.
+            DownloadStore.lastEnqueueRejection?.let { reason ->
+                Toast.makeText(context, reason, Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     /** Moves the title and offers Undo for the previous category. */

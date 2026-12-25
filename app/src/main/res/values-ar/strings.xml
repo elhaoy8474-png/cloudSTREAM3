@@ -421,6 +421,7 @@
     <string name="downloads_delete_confirm_text">سيتم حذف الملفات من التخزين.</string>
     <string name="downloads_clear_selection">إلغاء التحديد</string>
     <string name="downloads_delete_confirm_bulk">هتحذف %1$s ملف بحجم %2$s؟ الملفات هتتشال من التخزين ومش هينفع ترجعها.</string>
+    <string name="downloads_list_full">قائمة التنزيلات اتملت (٥٠٠ عنصر). احذف حاجة وجرب تاني.</string>
     <string name="download_starting">جارٍ البدء…</string>
     <string name="downloads_trash_title">سلة المهملات</string>
     <string name="downloads_trash_summary">%1$s ملف · %2$s · بتفضل ٧ أيام</string>

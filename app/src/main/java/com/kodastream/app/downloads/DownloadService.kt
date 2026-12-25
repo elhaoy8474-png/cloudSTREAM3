@@ -573,30 +573,15 @@ class DownloadService : Service() {
                 requestPump()
             }
 
-            ACTION_PAUSE_ALL -> {
-                synchronized(active) { active.keys.toList() }.forEach { cancelDownloadCalls(it) }
-                val jobs = synchronized(active) { active.values.toList() }
-                jobs.forEach { it.cancel() }
-                DownloadStore.current(this)
-                    .filter { it.state == DownloadStore.STATE_DOWNLOADING || it.state == DownloadStore.STATE_QUEUED }
-                    .forEach { DownloadStore.updateState(this, it.id, DownloadStore.STATE_PAUSED) }
-                requestPump()
-            }
+            ACTION_PAUSE_ALL -> stopEverything("pause all", pause = true)
 
             ACTION_CANCEL_ALL -> {
                 // This used to delete every unfinished download. Nothing offers it any
                 // more - the notification's button is gone - but a notification that is
                 // still on screen from an older build can fire it, and one tap must never
-                // destroy files. It now stops the queue the way Pause all does; deleting
-                // lives in the app, where it asks first.
+                // destroy files. It stops the queue instead; deleting lives in the app.
                 Log.w(TAG, "ACTION_CANCEL_ALL: refusing to delete from an intent, stopping the queue instead")
-                synchronized(active) { active.keys.toList() }.forEach { cancelDownloadCalls(it) }
-                val jobs = synchronized(active) { active.values.toList() }
-                jobs.forEach { it.cancel() }
-                DownloadStore.current(this)
-                    .filter { it.state == DownloadStore.STATE_DOWNLOADING || it.state == DownloadStore.STATE_QUEUED }
-                    .forEach { DownloadStore.updateState(this, it.id, DownloadStore.STATE_PAUSED) }
-                requestPump()
+                stopEverything("cancel all from an intent", pause = true)
             }
 
             // START and a sticky restart both fall through to the pump, which
@@ -641,20 +626,42 @@ class DownloadService : Service() {
     }
 
     private fun onDataSyncWindowEnded() {
-        Log.w(TAG, "onTimeout(): the dataSync window is used up, parking the queue")
         fgsTimedOut = true
-        synchronized(active) {
-            active.values.toList().forEach { it.cancel() }
-            active.clear()
+        stopEverything("the system ended this service's dataSync window", pause = true) {
+            DownloadResume.sync(this, hasUnfinishedDownloads(DownloadStore.current(this)))
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
         }
-        DownloadStore.current(this)
-            .filter { it.state == DownloadStore.STATE_DOWNLOADING }
-            .forEach { DownloadStore.updateState(this, it.id, DownloadStore.STATE_QUEUED) }
-        DownloadStore.flush(this)
-        DownloadResume.sync(this, hasUnfinishedDownloads(DownloadStore.current(this)))
-        releaseWakeLock()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+    }
+
+    /**
+     * The one way to stop everything. Cancels each download's calls, cancels the jobs,
+     * waits for them to finish writing, saves what is on disk, and only then runs [then].
+     * Clearing the active map under a live write is how two writers on one file happened
+     * before; every caller that needs to stop the queue goes through here instead.
+     */
+    private fun stopEverything(reason: String, pause: Boolean, then: (() -> Unit)? = null) {
+        Log.w(TAG, "stopEverything(): $reason")
+        synchronized(active) { active.keys.toList() }.forEach { cancelDownloadCalls(it) }
+        val jobs = synchronized(active) { active.values.toList() }
+        jobs.forEach { it.cancel() }
+        scope.launch {
+            jobs.forEach { job -> runCatching { withTimeoutOrNull(10_000L) { job.join() } } }
+            if (pause) {
+                DownloadStore.current(this@DownloadService)
+                    .filter {
+                        it.state == DownloadStore.STATE_DOWNLOADING || it.state == DownloadStore.STATE_QUEUED
+                    }
+                    .forEach {
+                        DownloadStore.updateState(this@DownloadService, it.id, DownloadStore.STATE_PAUSED)
+                    }
+            }
+            // The resume point is whatever the downloaders committed before they stopped.
+            DownloadStore.flush(this@DownloadService)
+            releaseWakeLock()
+            then?.invoke()
+            requestPump()
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -1520,7 +1527,12 @@ class DownloadService : Service() {
 
         runDownloadCall(id, client, request) { response ->
             if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
-            val decision = resumeDecision(startOffset, response.code)
+            val decision = resumeDecision(
+                startOffset = startOffset,
+                responseCode = response.code,
+                contentRange = response.header("Content-Range"),
+                contentLength = response.body?.contentLength() ?: -1L,
+            )
             if (decision == ResumeAction.ERROR) throw httpFailure(response.code)
 
             if (decision == ResumeAction.RESTART_FROM_ZERO) {
@@ -1606,7 +1618,13 @@ class DownloadService : Service() {
         }
     }
 
-    private class Segment(val url: String, val key: Pair<String, String>?)
+    private class Segment(
+        val url: String,
+        val key: Pair<String, String>?,
+        /** EXT-X-BYTERANGE length, or -1 when the segment is the whole resource. */
+        val rangeLength: Long = -1L,
+        val rangeOffset: Long = 0L,
+    )
 
     /** An HLS stream: fetch the playlist, download every segment (AES-128 aware), append to one .ts file. */
     private suspend fun downloadHls(id: String, job: Job?) {
@@ -1633,6 +1651,11 @@ class DownloadService : Service() {
 
         var mediaSequence = 0L
         var currentKey: Pair<String, String>? = null
+        // A byterange tag belongs to the next segment line; an offset left out means
+        // "straight after the previous range of the same resource".
+        var pendingRangeLength = -1L
+        var pendingRangeOffset = 0L
+        var nextRangeOffset = 0L
         val segments = ArrayList<Segment>()
         for (line in text.lineSequence()) {
             val trimmed = line.trim()
@@ -1641,16 +1664,44 @@ class DownloadService : Service() {
                     mediaSequence = trimmed.substringAfter(":").toLongOrNull() ?: 0
 
                 trimmed.startsWith("#EXT-X-KEY") -> {
-                    if (!trimmed.contains("METHOD=AES-128")) {
-                        throw IOException(getString(R.string.download_unsupported))
+                    // METHOD=NONE ends encryption for the segments that follow. It is a
+                    // valid tag, not an unsupported format.
+                    when {
+                        trimmed.contains("METHOD=NONE") -> currentKey = null
+                        trimmed.contains("METHOD=AES-128") -> {
+                            val keyUri = Regex("URI=\"([^\"]+)\"").find(trimmed)?.groupValues?.get(1) ?: ""
+                            val iv = Regex("IV=0[xX]([0-9a-fA-F]+)").find(trimmed)?.groupValues?.get(1) ?: ""
+                            currentKey = absolute(mediaPlaylistUrl, keyUri) to iv
+                        }
+                        else -> throw IOException(getString(R.string.download_unsupported))
                     }
-                    val keyUri = Regex("URI=\"([^\"]+)\"").find(trimmed)?.groupValues?.get(1) ?: ""
-                    val iv = Regex("IV=0[xX]([0-9a-fA-F]+)").find(trimmed)?.groupValues?.get(1) ?: ""
-                    currentKey = absolute(mediaPlaylistUrl, keyUri) to iv
                 }
 
-                trimmed.isNotEmpty() && !trimmed.startsWith("#") ->
-                    segments.add(Segment(absolute(mediaPlaylistUrl, trimmed), currentKey))
+                trimmed.startsWith("#EXT-X-BYTERANGE") -> {
+                    val spec = trimmed.substringAfter(":", "").trim()
+                    val length = spec.substringBefore('@').trim().toLongOrNull()
+                    if (length != null && length > 0L) {
+                        pendingRangeLength = length
+                        pendingRangeOffset = spec.substringAfter('@', "").trim().toLongOrNull()
+                            ?: nextRangeOffset
+                    }
+                }
+
+                trimmed.isNotEmpty() && !trimmed.startsWith("#") -> {
+                    segments.add(
+                        Segment(
+                            url = absolute(mediaPlaylistUrl, trimmed),
+                            key = currentKey,
+                            rangeLength = pendingRangeLength,
+                            rangeOffset = pendingRangeOffset,
+                        ),
+                    )
+                    if (pendingRangeLength > 0L) {
+                        nextRangeOffset = pendingRangeOffset + pendingRangeLength
+                        pendingRangeLength = -1L
+                        pendingRangeOffset = 0L
+                    }
+                }
             }
         }
         if (segments.isEmpty()) throw IOException("No segments in the playlist")
@@ -1662,8 +1713,16 @@ class DownloadService : Service() {
         if (DownloadLocations.shouldBlockForSpace(free, 50L * 1024 * 1024)) throw NotEnoughSpaceException()
 
         // The playlist is the resume identity. A segment number only means something
-        // inside the playlist it was counted in.
-        val playlistKey = hlsPlaylistKey(mediaSequence, segments.map { it.url })
+        // inside the playlist it was counted in, so the fingerprint covers every segment
+        // in order with its key and byte range, plus the init segment.
+        val playlistKey = hlsPlaylistFingerprint(
+            mediaSequence = mediaSequence,
+            initUri = initUrl,
+            parts = segments.map { segment ->
+                "${segment.url}|${segment.key?.first.orEmpty()}|${segment.key?.second.orEmpty()}|" +
+                    "${segment.rangeLength}@${segment.rangeOffset}"
+            },
+        )
         val samePlaylist = record.hlsPlaylistKey.isBlank() || record.hlsPlaylistKey == playlistKey
         DownloadStore.update(this, id) { d ->
             d.copy(fileUri = uri, hlsTotal = segments.size, hlsPlaylistKey = playlistKey)
@@ -2032,6 +2091,10 @@ class DownloadService : Service() {
         runDownloadCall(record.id, client, requestForRange(record, range)) { response ->
             if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
             if (response.code != 206) throw IOException("Range not honoured: HTTP ${response.code}")
+            val declared = contentRangeStart(response.header("Content-Range"))
+            if (declared != range.start) {
+                throw IOException("Range started at $declared, asked for ${range.start}")
+            }
             val body = response.body ?: throw IOException("Empty body")
             var written = 0L
             body.byteStream().use { input ->
@@ -2292,6 +2355,12 @@ class DownloadService : Service() {
         keyCache: MutableMap<String, ByteArray>,
         file: File,
     ) {
+        // A byte range inside an encrypted segment needs the cipher state of everything
+        // before it, which this downloader does not keep. Refuse it rather than write
+        // garbage that still looks like a finished file.
+        if (segment.rangeLength > 0L && segment.key != null) {
+            throw IOException(getString(R.string.download_unsupported))
+        }
         val cipher = segment.key?.let { (keyUrl, ivHex) ->
             val keyBytes = synchronized(keyCache) {
                 keyCache.getOrPut(keyUrl) { fetchBytesWith(client, keyUrl, record) }
@@ -2308,8 +2377,21 @@ class DownloadService : Service() {
             }
         }
         var declaredLength = -1L
-        runDownloadCall(record.id, client, requestFor(segment.url, client, record.headers)) { response ->
+        val request = requestFor(segment.url, client, record.headers).newBuilder().apply {
+            if (segment.rangeLength > 0L) {
+                val end = segment.rangeOffset + segment.rangeLength - 1L
+                header("Range", "bytes=${segment.rangeOffset}-$end")
+            }
+        }.build()
+        runDownloadCall(record.id, client, request) { response ->
             if (!response.isSuccessful) throw httpFailure(response.code)
+            if (segment.rangeLength > 0L) {
+                if (response.code != 206) throw IOException("Byte range not honoured: HTTP ${response.code}")
+                val start = contentRangeStart(response.header("Content-Range"))
+                if (start != null && start != segment.rangeOffset) {
+                    throw IOException("Byte range started at $start, asked for ${segment.rangeOffset}")
+                }
+            }
             val body = response.body ?: throw IOException("Empty body")
             declaredLength = body.contentLength()
             // A host that answers a segment request with its own error page is not
@@ -2577,14 +2659,54 @@ enum class ResumeAction {
  * Pure helper for deciding how to resume or start a direct download based on the
  * initial file offset and the server's HTTP response code.
  */
-internal fun resumeDecision(startOffset: Long, responseCode: Int): ResumeAction {
+internal fun resumeDecision(
+    startOffset: Long,
+    responseCode: Int,
+    contentRange: String? = null,
+    contentLength: Long = -1L,
+): ResumeAction {
     if (startOffset < 0L) return ResumeAction.ERROR
     return when {
-        startOffset == 0L && (responseCode == 200 || responseCode == 206) -> ResumeAction.APPEND
-        startOffset > 0L && responseCode == 206 -> ResumeAction.APPEND
+        responseCode == 416 -> ResumeAction.RESTART_FROM_ZERO
+        startOffset == 0L && responseCode == 200 -> ResumeAction.APPEND
+        startOffset == 0L && responseCode == 206 ->
+            // A ranged answer to a whole-file request still has to begin at zero.
+            if (contentRangeStart(contentRange) == 0L) ResumeAction.APPEND else ResumeAction.ERROR
         startOffset > 0L && responseCode == 200 -> ResumeAction.RESTART_FROM_ZERO
+        startOffset > 0L && responseCode == 206 -> {
+            val start = contentRangeStart(contentRange)
+            when {
+                // A 206 that does not say where it starts cannot be spliced anywhere.
+                start == null -> ResumeAction.ERROR
+                start != startOffset -> ResumeAction.ERROR
+                contentLength >= 0L && !contentRangeMatches(contentRange, start, contentLength) ->
+                    ResumeAction.ERROR
+                else -> ResumeAction.APPEND
+            }
+        }
         else -> ResumeAction.ERROR
     }
+}
+
+/** The first byte a `Content-Range: bytes X-Y/Z` header claims, or null when unreadable. */
+internal fun contentRangeStart(header: String?): Long? {
+    val spec = header?.substringAfter("bytes", "")?.trim().orEmpty()
+    if (spec.isEmpty()) return null
+    val range = spec.substringBefore('/')
+    val start = range.substringBefore('-').trim().toLongOrNull() ?: return null
+    return if (start >= 0L) start else null
+}
+
+/** True when the declared range is exactly the bytes the body should carry. */
+internal fun contentRangeMatches(header: String?, start: Long, contentLength: Long): Boolean {
+    val spec = header?.substringAfter("bytes", "")?.trim().orEmpty()
+    if (spec.isEmpty()) return false
+    val range = spec.substringBefore('/')
+    val from = range.substringBefore('-').trim().toLongOrNull() ?: return false
+    val to = range.substringAfter('-', "").trim().toLongOrNull() ?: return false
+    if (from != start) return false
+    if (to < from) return false
+    return (to - from + 1L) == contentLength
 }
 
 /** True when a failed attempt left more on disk than the previous failure did. */
@@ -3175,10 +3297,15 @@ internal fun isServerOverload(code: Int): Boolean = code == 502 || code == 503 |
  * and last segment. A resume point measured in one playlist cannot be applied to
  * another, so the two keys are compared before any segment index is trusted.
  */
-internal fun hlsPlaylistKey(mediaSequence: Long, segmentUrls: List<String>): String {
-    if (segmentUrls.isEmpty()) return ""
-    return "$mediaSequence|${segmentUrls.size}|" +
-        "${segmentUrls.first().hashCode()}|${segmentUrls.last().hashCode()}"
+internal fun hlsPlaylistFingerprint(mediaSequence: Long, initUri: String?, parts: List<String>): String {
+    if (parts.isEmpty()) return ""
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    digest.update("$mediaSequence|${initUri.orEmpty()}".toByteArray())
+    for (part in parts) {
+        digest.update(0x1F.toByte())
+        digest.update(part.toByteArray())
+    }
+    return digest.digest().joinToString("") { byte -> "%02x".format(byte) }
 }
 
 internal fun serverOverloadBackoffDelaySeconds(attempt: Int): Int = when (attempt) {
