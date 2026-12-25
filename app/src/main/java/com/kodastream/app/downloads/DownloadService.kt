@@ -51,6 +51,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.Dispatcher
 import okhttp3.Headers.Companion.toHeaders
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.EOFException
@@ -184,12 +185,12 @@ class DownloadService : Service() {
      */
     private val overloadStrikes = HashMap<String, Int>()
     /**
-     * The OkHttp clients each download has open. Cancelling the coroutine does not
-     * close the socket: the transfer is a blocking execute(), so the old connection
-     * kept reading for up to the read timeout and could still write into the file
-     * after the app believed the download had stopped. Pause closes these instead.
+     * The calls each download has open. Cancelling the coroutine does not close the
+     * socket: the transfer is a blocking execute(), so the old connection kept reading
+     * for up to the read timeout and could still write into the file after the app
+     * believed the download had stopped. Pause closes these calls, and only these.
      */
-    private val downloadClients = HashMap<String, MutableList<OkHttpClient>>()
+    private val downloadCalls = DownloadCalls()
     private lateinit var notifications: NotificationManager
     private var lastNotificationAt = 0L
     private var lastNotificationSignature: String? = null
@@ -304,24 +305,36 @@ class DownloadService : Service() {
                 readTimeout(Duration.ofSeconds(30))
             }
             .build()
-            .also { trackClient(record.id, it) }
-    }
-
-    /** Remembers a client so [cancelDownloadCalls] can reach its sockets. */
-    private fun trackClient(id: String, client: OkHttpClient) {
-        synchronized(active) {
-            val list = downloadClients.getOrPut(id) { mutableListOf() }
-            if (list.none { it === client }) list.add(client)
-        }
     }
 
     /**
-     * Closes every socket [id] has open right now. This is what makes pause and cancel
-     * mean something: coroutine cancellation alone leaves a blocking execute() running.
+     * Closes the sockets [id] has open right now, and nothing else. Cancelling a client's
+     * dispatcher would close the wrong things: every client built from the app's base
+     * client shares that dispatcher, so it would also kill the other download in flight,
+     * the player's stream and any extension request.
      */
     private fun cancelDownloadCalls(id: String) {
-        val clients = synchronized(active) { downloadClients.remove(id) } ?: return
-        clients.forEach { client -> runCatching { client.dispatcher.cancelAll() } }
+        downloadCalls.cancel(id)
+    }
+
+    /**
+     * Runs a call for [id] and keeps its handle while it is open. A blocking execute()
+     * ignores coroutine cancellation; cancelling this handle is what actually stops it.
+     * Inline so the block keeps its non-local returns, exactly like the `use` it replaces.
+     */
+    private inline fun <T> runDownloadCall(
+        id: String,
+        client: OkHttpClient,
+        request: Request,
+        block: (okhttp3.Response) -> T,
+    ): T {
+        val call = client.newCall(request)
+        downloadCalls.track(id, call)
+        try {
+            return call.execute().use(block)
+        } finally {
+            downloadCalls.untrack(id, call)
+        }
     }
 
     /** Providers sometimes hand out header maps okhttp refuses; clean them. */
@@ -639,7 +652,6 @@ class DownloadService : Service() {
                         } finally {
                             synchronized(active) {
                                 active.remove(download.id)
-                                downloadClients.remove(download.id)
                             }
                             requestPump()
                         }
@@ -1274,7 +1286,7 @@ class DownloadService : Service() {
             if (shouldSegmentDirect(probe.supported, probe.total, connections) &&
                 (startOffset == 0L || resumingPieces)
             ) {
-                val pool = segmentClient(client, connections).also { trackClient(id, it) }
+                val pool = segmentClient(client, connections)
                 val finished = try {
                     downloadDirectSegmented(
                         id = id,
@@ -1321,7 +1333,7 @@ class DownloadService : Service() {
             }
             .build()
 
-        client.newCall(request).execute().use { response ->
+        runDownloadCall(id, client, request) { response ->
             if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
             val decision = resumeDecision(startOffset, response.code)
             if (decision == ResumeAction.ERROR) throw httpFailure(response.code)
@@ -1527,11 +1539,7 @@ class DownloadService : Service() {
         tempDir.deleteRecursively()
         val keyCache = HashMap<String, ByteArray>()
         val client = clientFor(record)
-        val segmentPool = if (concurrency > 1) {
-            segmentClient(client, concurrency).also { trackClient(id, it) }
-        } else {
-            null
-        }
+        val segmentPool = if (concurrency > 1) segmentClient(client, concurrency) else null
         val service = this
 
         // The resume point is written on a clock, not on every segment. One
@@ -1784,7 +1792,7 @@ class DownloadService : Service() {
             }
             .build()
         return try {
-            client.newCall(request).execute().use { response ->
+            runDownloadCall(record.id, client, request) { response ->
                 if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
                 if (response.code == 206) {
                     val total = response.header("Content-Range")
@@ -1818,7 +1826,7 @@ class DownloadService : Service() {
         range: ByteRange,
         file: File,
     ) {
-        client.newCall(requestForRange(record, range)).execute().use { response ->
+        runDownloadCall(record.id, client, requestForRange(record, range)) { response ->
             if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
             if (response.code != 206) throw IOException("Range not honoured: HTTP ${response.code}")
             val body = response.body ?: throw IOException("Empty body")
@@ -2094,7 +2102,7 @@ class DownloadService : Service() {
             }
         }
         var declaredLength = -1L
-        client.newCall(requestFor(segment.url, client, record.headers)).execute().use { response ->
+        runDownloadCall(record.id, client, requestFor(segment.url, client, record.headers)) { response ->
             if (!response.isSuccessful) throw httpFailure(response.code)
             val body = response.body ?: throw IOException("Empty body")
             declaredLength = body.contentLength()
@@ -2201,7 +2209,7 @@ class DownloadService : Service() {
             .build()
 
     private fun fetchText(url: String, record: DownloadStore.Download): String =
-        clientFor(record).newCall(requestFor(url, clientFor(record), record.headers)).execute().use { response ->
+        runDownloadCall(record.id, clientFor(record), requestFor(url, clientFor(record), record.headers)) { response ->
             if (!response.isSuccessful) throw httpFailure(response.code)
             response.body?.string() ?: throw IOException("Empty body")
         }
@@ -2210,7 +2218,7 @@ class DownloadService : Service() {
         fetchBytesWith(clientFor(record), url, record)
 
     private fun fetchBytesWith(client: OkHttpClient, url: String, record: DownloadStore.Download): ByteArray =
-        client.newCall(requestFor(url, client, record.headers)).execute().use { response ->
+        runDownloadCall(record.id, client, requestFor(url, client, record.headers)) { response ->
             if (!response.isSuccessful) throw httpFailure(response.code)
             response.body?.bytes() ?: throw IOException("Empty body")
         }
@@ -2974,3 +2982,35 @@ internal fun serverOverloadBackoffDelaySeconds(attempt: Int): Int = when (attemp
  */
 internal fun serverOverloadErrorMessage(code: Int): String =
     "Server busy (HTTP $code). Tap retry to try this episode again."
+
+/**
+ * The calls each download has open, keyed by download id. Cancelling the coroutine
+ * never closes a blocking execute(), so a pause has to cancel the call itself. Doing
+ * that through the client's dispatcher would be wrong: every client built from the
+ * app's base client shares one dispatcher, and closing it would kill the other
+ * download and the video he is watching. Cancelling the calls by id cannot.
+ */
+internal class DownloadCalls {
+    private val calls = HashMap<String, MutableList<Call>>()
+
+    fun track(id: String, call: Call) {
+        synchronized(this) { calls.getOrPut(id) { mutableListOf() }.add(call) }
+    }
+
+    fun untrack(id: String, call: Call) {
+        synchronized(this) {
+            val list = calls[id] ?: return
+            list.removeAll { it === call }
+            if (list.isEmpty()) calls.remove(id)
+        }
+    }
+
+    /** Closes exactly this download's calls, and leaves every other one running. */
+    fun cancel(id: String) {
+        val open = synchronized(this) { calls.remove(id) } ?: return
+        open.forEach { call -> runCatching { call.cancel() } }
+    }
+
+    /** How many calls this download has open; used by the tests. */
+    fun openCount(id: String): Int = synchronized(this) { calls[id]?.size ?: 0 }
+}
