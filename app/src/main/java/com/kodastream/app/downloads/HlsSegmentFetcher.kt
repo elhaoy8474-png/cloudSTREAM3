@@ -86,6 +86,9 @@ internal class HlsSegmentFetcher(
             }
         }
         if (file.length() == 0L) throw IOException("Empty segment $index")
+        if (segment.byteRange != null && file.length() != segment.byteRange.length) {
+            throw IOException("Short HLS byte range $index: ${file.length()}/${segment.byteRange.length} bytes")
+        }
         if (declaredLength >= 0L && file.length() != declaredLength) {
             throw IOException("Short segment $index: ${file.length()}/$declaredLength")
         }
