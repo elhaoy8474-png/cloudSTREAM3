@@ -24,12 +24,12 @@ internal data class HlsByteRangePlaylist(
 
 /**
  * Parses RFC 8216 EXT-X-BYTERANGE and EXT-X-MAP BYTERANGE attributes.
- * An omitted offset is only legal when a preceding sub-range of the same
- * resolved resource establishes the next byte position.
+ * An omitted media-segment offset is only legal when the immediately preceding
+ * media segment is a sub-range of the same resolved resource.
  */
 internal fun parseHlsByteRangePlaylist(playlistText: String, baseUrl: String): HlsByteRangePlaylist {
     val segments = ArrayList<HlsMediaSegment>()
-    val previousSegmentEndByResource = HashMap<String, Long>()
+    var previousSegmentRange: Pair<String, Long>? = null
     val previousMapEndByResource = HashMap<String, Long>()
     var pendingRange: String? = null
     var initMap: HlsMediaMap? = null
@@ -56,13 +56,15 @@ internal fun parseHlsByteRangePlaylist(playlistText: String, baseUrl: String): H
             }
             trimmed.isNotEmpty() && !trimmed.startsWith("#") -> {
                 val absoluteUrl = resolveHlsUri(baseUrl, trimmed)
+                val implicitOffset = previousSegmentRange
+                    ?.takeIf { it.first == absoluteUrl }
+                    ?.second
                 val range = pendingRange?.let {
-                    val parsed = parseHlsByteRange(it, previousSegmentEndByResource[absoluteUrl])
+                    parseHlsByteRange(it, implicitOffset)
                         ?: throw IllegalArgumentException("Invalid EXT-X-BYTERANGE for $absoluteUrl")
-                    previousSegmentEndByResource[absoluteUrl] = parsed.endExclusive
-                    parsed
                 }
                 segments += HlsMediaSegment(absoluteUrl, range)
+                previousSegmentRange = range?.let { absoluteUrl to it.endExclusive }
                 pendingRange = null
             }
         }
