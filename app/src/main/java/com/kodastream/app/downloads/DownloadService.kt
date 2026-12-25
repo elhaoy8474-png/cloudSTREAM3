@@ -3115,12 +3115,6 @@ internal fun isServerOverload(code: Int): Boolean = code == 502 || code == 503 |
  * Pure helper for exponential backoff delay (in seconds) based on overload retry attempt.
  * Retry 1: 5s, Retry 2: 10s, Retry 3: 20s.
  */
-/**
- * A stable identity for a media playlist: its media sequence, its length and the first
- * and last segment. A resume point measured in one playlist cannot be applied to
- * another, so the two keys are compared before any segment index is trusted.
- */
-
 internal fun serverOverloadBackoffDelaySeconds(attempt: Int): Int = when (attempt) {
     1 -> 5
     2 -> 10
@@ -3133,11 +3127,3 @@ internal fun serverOverloadBackoffDelaySeconds(attempt: Int): Int = when (attemp
  */
 internal fun serverOverloadErrorMessage(code: Int): String =
     "Server busy (HTTP $code). Tap retry to try this episode again."
-
-/**
- * The calls each download has open, keyed by download id. Cancelling the coroutine
- * never closes a blocking execute(), so a pause has to cancel the call itself. Doing
- * that through the client's dispatcher would be wrong: every client built from the
- * app's base client shares one dispatcher, and closing it would kill the other
- * download and the video he is watching. Cancelling the calls by id cannot.
- */
