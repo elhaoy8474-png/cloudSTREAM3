@@ -3,13 +3,13 @@ package com.kodastream.app.engine
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 
-internal enum class ProviderHealthState {
+enum class ProviderHealthState {
     HEALTHY,
     DEGRADED,
     UNAVAILABLE,
 }
 
-internal data class ProviderHealthSnapshot(
+data class ProviderHealthSnapshot(
     val providerName: String,
     val state: ProviderHealthState,
     val successes: Long,
@@ -26,7 +26,7 @@ internal data class ProviderHealthSnapshot(
   * Process-local provider health. It deliberately stores no URLs, user queries,
   * headers, or account data and performs no network or telemetry calls.
   */
-internal object ProviderHealthMonitor {
+object ProviderHealthMonitor {
     private const val WINDOW_SIZE = 20
     private const val UNAVAILABLE_AFTER_FAILURES = 3
     private const val DEGRADED_FAILURE_RATIO = 0.5
@@ -101,7 +101,7 @@ internal object ProviderHealthMonitor {
         }
 
     fun all(): List<ProviderHealthSnapshot> =
-        providers.keys().toList().mapNotNull(::health).sortedBy { it.providerName.lowercase() }
+        providers.keys.toList().mapNotNull(::health).sortedBy { it.providerName.lowercase() }
 
     fun reset() {
         providers.clear()
