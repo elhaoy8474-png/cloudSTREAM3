@@ -20,9 +20,10 @@ internal data class HlsDownloadSegment(
  * tracked-call boundary so cancellation still closes the exact OkHttp call.
  */
 internal class HlsSegmentFetcher(
-    private val fetchBytes: (url: String, byteRange: HlsByteRange?) -> ByteArray,
+    private val fetchResourceBytes: (url: String, byteRange: HlsByteRange?) -> ByteArray,
     private val requestFor: (url: String, byteRange: HlsByteRange?) -> Request,
     private val execute: (request: Request, consume: (Response) -> Unit) -> Unit,
+    private val httpFailure: (Int) -> Throwable,
 ) {
     fun fetchBytes(
         segment: HlsDownloadSegment,
@@ -30,7 +31,7 @@ internal class HlsSegmentFetcher(
         mediaSequence: Long,
         keyCache: MutableMap<String, ByteArray>,
     ): ByteArray {
-        val raw = fetchBytes(segment.url, segment.byteRange)
+        val raw = fetchResourceBytes(segment.url, segment.byteRange)
         return decryptIfNeeded(raw, segment.key, index, mediaSequence, keyCache)
     }
 
@@ -54,7 +55,7 @@ internal class HlsSegmentFetcher(
                     throw IOException("HLS segment Content-Range does not match requested bytes")
                 }
             } else if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code}")
+                throw httpFailure(response.code)
             }
             val body = response.body ?: throw IOException("Empty body")
             declaredLength = body.contentLength()
@@ -109,7 +110,7 @@ internal class HlsSegmentFetcher(
     ): Cipher? {
         val (keyUrl, ivHex) = key ?: return null
         val keyBytes = synchronized(keyCache) {
-            keyCache.getOrPut(keyUrl) { fetchBytes(keyUrl, null) }
+            keyCache.getOrPut(keyUrl) { fetchResourceBytes(keyUrl, null) }
         }
         if (keyBytes.size != 16) throw IOException("Bad AES key length ${keyBytes.size}")
         return Cipher.getInstance("AES/CBC/NoPadding").apply {
