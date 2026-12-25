@@ -27,7 +27,7 @@ internal fun resumeDecision(startOffset: Long, responseCode: Int): ResumeAction 
     }
 }
 
-internal data class ContentRange(val start: Long, val end: Long, val total: Long) {
+internal data class ContentRange(val start: Long, val end: Long, val total: Long?) {
     val length: Long get() = end - start + 1L
 }
 
@@ -37,8 +37,9 @@ internal fun parseContentRange(header: String?): ContentRange? {
         .matchEntire(header.trim()) ?: return null
     val start = match.groupValues[1].toLongOrNull() ?: return null
     val end = match.groupValues[2].toLongOrNull() ?: return null
-    val total = match.groupValues[3].toLongOrNull() ?: return null
-    if (end < start || total <= end) return null
+    val total = match.groupValues[3].takeUnless { it == "*" }?.toLongOrNull()
+    if (match.groupValues[3] != "*" && total == null) return null
+    if (end < start || (total != null && total <= end)) return null
     return ContentRange(start, end, total)
 }
 
@@ -51,7 +52,7 @@ internal fun isExpectedContentRange(
     if (actual == null || actual.start != expectedStart) return false
     if (expectedEnd != null && actual.end != expectedEnd) return false
     if (expectedTotal != null && actual.total != expectedTotal) return false
-    return actual.end < actual.total
+    return actual.total == null || actual.end < actual.total
 }
 
 internal fun hlsPlaylistKey(
