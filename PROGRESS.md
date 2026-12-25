@@ -13,6 +13,7 @@ Main branch: untouched.
 - [x] HLS resume identity now uses SHA-256 over ordered segment URLs, per-segment key/IV descriptors, media sequence, and initialization-map URL.
 - [x] HLS `METHOD=NONE` clears encryption state; unsupported methods remain rejected.
 - [x] Added regression tests for malformed/mismatched Content-Range and HLS identity changes.
+- [x] Extracted pure HTTP/HLS protocol validation into `DownloadProtocol.kt` so the rules are independently testable.
 - [x] CI now runs for `fix/**` branches and includes debug assemble, unit tests, lint, library JVM tests, Mihon compatibility tests, and release APK assembly.
 
 ## Verification
