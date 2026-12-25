@@ -29,7 +29,8 @@ internal data class HlsByteRangePlaylist(
  */
 internal fun parseHlsByteRangePlaylist(playlistText: String, baseUrl: String): HlsByteRangePlaylist {
     val segments = ArrayList<HlsMediaSegment>()
-    val previousEndByResource = HashMap<String, Long>()
+    val previousSegmentEndByResource = HashMap<String, Long>()
+    val previousMapEndByResource = HashMap<String, Long>()
     var pendingRange: String? = null
     var initMap: HlsMediaMap? = null
 
@@ -46,9 +47,9 @@ internal fun parseHlsByteRangePlaylist(playlistText: String, baseUrl: String): H
                 val absoluteUrl = resolveHlsUri(baseUrl, uri)
                 val rangeValue = hlsAttribute(attributes, "BYTERANGE")
                 val range = rangeValue?.let {
-                    val parsed = parseHlsByteRange(it, previousEndByResource[absoluteUrl])
+                    val parsed = parseHlsByteRange(it, previousMapEndByResource[absoluteUrl])
                         ?: throw IllegalArgumentException("Invalid EXT-X-MAP BYTERANGE")
-                    previousEndByResource[absoluteUrl] = parsed.endExclusive
+                    previousMapEndByResource[absoluteUrl] = parsed.endExclusive
                     parsed
                 }
                 initMap = HlsMediaMap(absoluteUrl, range)
@@ -56,9 +57,9 @@ internal fun parseHlsByteRangePlaylist(playlistText: String, baseUrl: String): H
             trimmed.isNotEmpty() && !trimmed.startsWith("#") -> {
                 val absoluteUrl = resolveHlsUri(baseUrl, trimmed)
                 val range = pendingRange?.let {
-                    val parsed = parseHlsByteRange(it, previousEndByResource[absoluteUrl])
+                    val parsed = parseHlsByteRange(it, previousSegmentEndByResource[absoluteUrl])
                         ?: throw IllegalArgumentException("Invalid EXT-X-BYTERANGE for $absoluteUrl")
-                    previousEndByResource[absoluteUrl] = parsed.endExclusive
+                    previousSegmentEndByResource[absoluteUrl] = parsed.endExclusive
                     parsed
                 }
                 segments += HlsMediaSegment(absoluteUrl, range)
