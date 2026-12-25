@@ -26,7 +26,11 @@ class DownloadProtocolValidationTest {
         assertNull(parseContentRange("items 100-199/1000"))
         assertNull(parseContentRange("bytes 199-100/1000"))
         assertNull(parseContentRange("bytes 0-10/10"))
-        assertNull(parseContentRange("bytes 0-10/*"))
+        // A complete length of "*" is legal on the wire, but it must never satisfy a
+        // check that needs the real file size (range probe, DONE, segmentation).
+        val unknownTotal = parseContentRange("bytes 0-10/*")
+        assertNull(unknownTotal?.total)
+        assertTrue(!isExpectedContentRange(unknownTotal, 0L, 10L, 1_000L))
     }
 
     @Test
