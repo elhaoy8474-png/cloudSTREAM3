@@ -82,6 +82,18 @@ class HlsByteRangeTest {
     }
 
     @Test
+    fun hlsAesIvUsesExplicitHexOrMediaSequenceBigEndian() {
+        assertEquals(
+            listOf(0x00, 0x00, 0x00, 0x2A),
+            hlsSegmentIv("0x2A", 42L).takeLast(4).map { it.toInt() and 0xFF },
+        )
+        assertEquals(
+            listOf(0x00, 0x00, 0x00, 0x2A),
+            hlsSegmentIv("", 42L).takeLast(4).map { it.toInt() and 0xFF },
+        )
+    }
+
+    @Test
     fun supportsMapByteRangeWithAttributesInEitherOrder() {
         val first = parseHlsByteRangePlaylist(
             """#EXT-X-MAP:BYTERANGE="64@128",URI="init.mp4"""",
