@@ -67,6 +67,25 @@ class DownloadProtocolValidationTest {
     }
 
     @Test
+    fun aRefreshedTokenIsNotANewPlaylist() {
+        val first = listOf("https://cdn.example/v/ep1/seg0.ts?token=aaa", "https://cdn.example/v/ep1/seg1.ts?token=aaa")
+        val second = listOf("https://cdn.example/v/ep1/seg0.ts?token=bbb", "https://cdn.example/v/ep1/seg1.ts?token=bbb")
+        assertEquals(hlsPlaylistKey(10L, first), hlsPlaylistKey(10L, second))
+        // A different video is still a different playlist.
+        val other = listOf("https://cdn.example/v/ep2/seg0.ts?token=aaa", "https://cdn.example/v/ep2/seg1.ts?token=aaa")
+        assertNotEquals(hlsPlaylistKey(10L, first), hlsPlaylistKey(10L, other))
+    }
+
+    @Test
+    fun aWeakEtagIsNeverSentAsIfRange() {
+        // RFC 7233: a compliant host ignores If-Range carrying a weak tag and answers 200,
+        // which would restart a healthy download on every attempt.
+        assertNull(ifRangeValue("W/\"abc\"", ""))
+        assertEquals("\"abc\"", ifRangeValue("\"abc\"", ""))
+        assertEquals("Wed, 21 Oct 2015 07:28:00 GMT", ifRangeValue("W/\"abc\"", "Wed, 21 Oct 2015 07:28:00 GMT"))
+    }
+
+    @Test
     fun playlistIdentityIsDeterministicAndOrderSensitive() {
         val segments = listOf("s0", "s1", "s2")
         assertEquals(

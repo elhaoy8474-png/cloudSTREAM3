@@ -1565,7 +1565,16 @@ class DownloadService : Service() {
             }
 
             if (decision == ResumeAction.RESTART_FROM_ZERO) {
-                logWarning("DownloadService", "Server ignored Range, restarting from 0")
+                // Two very different things land here. With a validator sent, the host is
+                // saying the file changed, and starting again is the only safe answer.
+                // Without one, the host simply does not do ranges, so it was never
+                // resuming anything: that is not a restart the user needs to be told
+                // about, it is how this host always behaves.
+                val sentValidator = ifRangeFor(record) != null
+                logWarning(
+                    "DownloadService",
+                    "Server answered 200 to a Range request (validator=$sentValidator), starting at 0",
+                )
                 DownloadLocations.delete(this, uri)
                 val again = DownloadLocations.ensureTarget(this, record, fresh = true)
                 uri = again.uri ?: throw TargetFileException(again.failure)
@@ -1573,7 +1582,7 @@ class DownloadService : Service() {
                     DownloadStore.update(this, id) { d -> d.copy(partName = again.partName) }
                 }
                 startOffset = 0L
-                DownloadStore.update(this, id) { d -> d.copy(restartedFromZero = true) }
+                DownloadStore.update(this, id) { d -> d.copy(restartedFromZero = sentValidator) }
             }
 
             val directType = response.body?.contentType()?.toString()?.lowercase().orEmpty()
@@ -2208,7 +2217,9 @@ class DownloadService : Service() {
         runValidators[record.id] ?: ifRangeValue(record.etag, record.lastModified)
 
     private fun rememberValidators(id: String, response: Response, replace: Boolean) {
-        val etag = response.header("ETag").orEmpty()
+        // A weak tag is not usable in If-Range, so it is not remembered at all: sending
+        // one makes a compliant host ignore the header and send the whole file back.
+        val etag = response.header("ETag").orEmpty().takeIf { isStrongEtag(it) }.orEmpty()
         val lastModified = response.header("Last-Modified").orEmpty()
         val value = ifRangeValue(etag, lastModified) ?: return
         if (replace) runValidators[id] = value else runValidators.putIfAbsent(id, value)
