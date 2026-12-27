@@ -135,6 +135,13 @@ object DownloadStore {
         /** The Last-Modified fallback for hosts that send no ETag. Same job as [etag]. */
         val lastModified: String = "",
         /**
+         * The name the file is written under while it is incomplete, e.g. "episode.part.mp4".
+         * A finished download is renamed to [fileName] in one step, so a half-written file
+         * never shows up in the library under the name it will keep. Empty on records that
+         * predate the part name.
+         */
+        val partName: String = "",
+        /**
          * True when the host ignored a Range request and this file had to start
          * again from zero. The screen shows it so a download that jumps back to
          * 0% does not look stuck. Cleared once the file completes.
@@ -493,7 +500,12 @@ object DownloadLocations {
     /** Why a target file could not be made, so the screen can say which one it was. */
     enum class TargetFailure { NO_FOLDER, NO_SPACE, CREATE_REFUSED }
 
-    data class TargetFile(val uri: String? = null, val failure: TargetFailure? = null)
+    data class TargetFile(
+        val uri: String? = null,
+        val failure: TargetFailure? = null,
+        /** The incomplete name the file was created under, empty when it was not one. */
+        val partName: String = "",
+    )
 
     /**
      * Creates (or re-uses for resume) the target file.
@@ -525,17 +537,27 @@ object DownloadLocations {
 
         if (folderUri.startsWith("content://")) {
             val folder = folderDoc(context, folderUri) ?: return TargetFile(failure = TargetFailure.NO_FOLDER)
-            if (fresh) folder.findFile(download.fileName)?.delete()
+            val part = partDisplayName(download.fileName)
+            if (fresh) {
+                folder.findFile(download.fileName)?.delete()
+                folder.findFile(part)?.delete()
+            }
             // Three tries, cheapest first: the plain name, then a disambiguated one,
-            // then a short generated one that no provider can object to.
+            // then a short generated one that no provider can object to. Every one of
+            // them is created under a part name.
             val names = listOf(
-                baseName,
-                "$baseName (2)".take(120),
-                shortTargetName(download, extension),
+                "$baseName.part",
+                "$baseName (2).part".take(120),
+                shortTargetName(download, extension).substringBeforeLast('.').take(120) + ".part",
             )
             for (name in names) {
                 val created = runCatching { folder.createFile(mime, name) }.getOrNull()
-                if (created != null) return TargetFile(created.uri.toString())
+                if (created != null) {
+                    return TargetFile(
+                        uri = created.uri.toString(),
+                        partName = created.name ?: part,
+                    )
+                }
             }
             return TargetFile(failure = TargetFailure.CREATE_REFUSED)
         }
@@ -543,8 +565,56 @@ object DownloadLocations {
         val folder = File(Uri.parse(folderUri).path ?: return TargetFile(failure = TargetFailure.NO_FOLDER))
         if (!folder.exists() && !folder.mkdirs()) return TargetFile(failure = TargetFailure.NO_FOLDER)
         if (!folder.canWrite()) return TargetFile(failure = TargetFailure.NO_FOLDER)
-        if (fresh) File(folder, download.fileName).delete()
-        return TargetFile(Uri.fromFile(File(folder, download.fileName)).toString())
+        val part = partDisplayName(download.fileName)
+        if (fresh) {
+            File(folder, download.fileName).delete()
+            File(folder, part).delete()
+        }
+        return TargetFile(Uri.fromFile(File(folder, part)).toString(), partName = part)
+    }
+
+    /**
+     * The name a download is written under while it is incomplete: "episode.mp4" becomes
+     * "episode.part.mp4". Nothing half-written is ever visible under the name it will keep.
+     */
+    fun partDisplayName(fileName: String): String {
+        val dot = fileName.lastIndexOf('.')
+        return if (dot <= 0) "$fileName.part" else fileName.substring(0, dot) + ".part" + fileName.substring(dot)
+    }
+
+    /**
+     * Renames a finished download from its part name to the name it keeps, and points the
+     * record at the renamed file. Returns the uri now in use, or null when there was
+     * nothing to rename or the provider refused - in which case the bytes stay exactly
+     * where they are under the part name, playable, and are never deleted for this.
+     */
+    fun finalizeTarget(context: Context, download: DownloadStore.Download?): String? {
+        if (download == null) return null
+        val uriString = download.fileUri ?: return null
+        if (download.partName.isBlank()) return null
+        if (displayName(context, uriString) == download.fileName) {
+            DownloadStore.update(context, download.id) { d -> d.copy(partName = "") }
+            return uriString
+        }
+        val renamed = runCatching {
+            if (uriString.startsWith("content://")) {
+                val doc = DocumentFile.fromSingleUri(context, Uri.parse(uriString))
+                if (doc != null && doc.renameTo(download.fileName)) uriString else null
+            } else {
+                val source = File(Uri.parse(uriString).path ?: return@runCatching null)
+                val destination = File(source.parentFile, download.fileName)
+                if (source.renameTo(destination)) Uri.fromFile(destination).toString() else null
+            }
+        }.getOrNull()
+        if (renamed == null) {
+            // The provider will not rename it. Keep the file, stop retrying on every pump.
+            DownloadStore.update(context, download.id) { d -> d.copy(partName = "") }
+            return null
+        }
+        DownloadStore.update(context, download.id) { d ->
+            d.copy(fileUri = renamed, partName = "")
+        }
+        return renamed
     }
 
     /** A name that fits any filesystem: season/episode plus a short hash, no long title. */

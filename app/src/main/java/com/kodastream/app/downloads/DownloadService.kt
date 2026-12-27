@@ -49,8 +49,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.joinAll
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Dispatcher
@@ -924,6 +922,9 @@ class DownloadService : Service() {
                 if (latest.posterUrl != null && DownloadStore.find(this, id)?.posterUri == null) {
                     downloadPoster(id)
                 }
+                // The bytes are all there: give the file the name it keeps. A provider
+                // that refuses the rename leaves it under the part name, still playable.
+                DownloadLocations.finalizeTarget(this, DownloadStore.find(this, id))
                 // Finished means the file on disk is the whole file, not that the
                 // downloader ran out of work. A short file must never be called done.
                 val finished = DownloadStore.find(this, id)
@@ -1460,6 +1461,9 @@ class DownloadService : Service() {
             DownloadLocations.ensureTarget(this, record, fresh = !resume)
         } ?: throw StorageTimeoutException("ensureTarget")
         var uri = target.uri ?: throw TargetFileException(target.failure)
+        if (target.partName.isNotBlank()) {
+            DownloadStore.update(this, id) { d -> d.copy(partName = target.partName) }
+        }
         markStage(id, "transfer")
         var startOffset = if (resume) DownloadLocations.fileLength(this, uri) else 0L
 
@@ -1552,6 +1556,9 @@ class DownloadService : Service() {
                 DownloadLocations.delete(this, uri)
                 val again = DownloadLocations.ensureTarget(this, record, fresh = true)
                 uri = again.uri ?: throw TargetFileException(again.failure)
+                if (again.partName.isNotBlank()) {
+                    DownloadStore.update(this, id) { d -> d.copy(partName = again.partName) }
+                }
                 startOffset = 0L
                 DownloadStore.update(this, id) { d -> d.copy(restartedFromZero = true) }
             }
@@ -1640,6 +1647,9 @@ class DownloadService : Service() {
             DownloadLocations.ensureTarget(this, record, fresh = !resume)
         } ?: throw StorageTimeoutException("ensureTarget")
         val uri = target.uri ?: throw TargetFileException(target.failure)
+        if (target.partName.isNotBlank()) {
+            DownloadStore.update(this, id) { d -> d.copy(partName = target.partName) }
+        }
 
         markStage(id, "playlist")
         val playlistUrl = record.linkUrl
@@ -1850,14 +1860,14 @@ class DownloadService : Service() {
                     // to the target out of playlist order.
                     val staged = ConcurrentHashMap<Int, File>()
                     val signals = HashMap<Int, CompletableDeferred<Unit>>()
-                    val permits = Semaphore(concurrency)
+                    val governor = ThroughputGovernor(max = concurrency)
                     var scheduled = index
                     var sampleBytes = receivedBytes
                     var sampleAt = System.currentTimeMillis()
                     coroutineScope {
                         while (index < segments.size) {
                             checkAlive(job)
-                            val lookaheadEnd = segmentWindowEnd(index, segments.size, concurrency)
+                            val lookaheadEnd = segmentWindowEnd(index, segments.size, governor.target)
                             while (scheduled < lookaheadEnd) {
                                 val segmentIndex = scheduled++
                                 val signal = CompletableDeferred<Unit>()
@@ -1875,7 +1885,9 @@ class DownloadService : Service() {
                                         var attempt = 0
                                         while (true) {
                                             try {
-                                                permits.withPermit {
+                                                governor.acquire()
+                                                val startedAt = System.currentTimeMillis()
+                                                try {
                                                     checkAlive(job)
                                                     HlsSegmentFetcher(
                                                         fetchResourceBytes = { url, range -> fetchBytesWith(segmentPool, url, record, range) },
@@ -1891,6 +1903,12 @@ class DownloadService : Service() {
                                                         keyCache = keyCache,
                                                         file = temp,
                                                     )
+                                                } finally {
+                                                    governor.release()
+                                                    // Measured on the whole fetch, so the rate is what
+                                                    // this link actually delivered for this segment.
+                                                    val elapsedMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                                                    governor.observe(temp.length() * 1_000.0 / elapsedMs)
                                                 }
                                                 if (!HlsStage.markStaged(temp, file)) {
                                                     throw IOException("Could not stage segment $segmentIndex")
