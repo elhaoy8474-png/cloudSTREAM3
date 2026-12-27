@@ -34,6 +34,21 @@ class DownloadProtocolValidationTest {
     }
 
     @Test
+    fun anIfRangeValidatorIsSentOnlyWhenOneWasStored() {
+        assertNull(ifRangeValue("", ""))
+        assertEquals("\"abc123\"", ifRangeValue("\"abc123\"", "Wed, 21 Oct 2015 07:28:00 GMT"))
+        assertEquals("Wed, 21 Oct 2015 07:28:00 GMT", ifRangeValue("", "Wed, 21 Oct 2015 07:28:00 GMT"))
+    }
+
+    @Test
+    fun aReplacedFileRestartsFromZeroInsteadOfAppending() {
+        // If-Range not recognised: the host answers 200 with the whole file.
+        assertEquals(ResumeAction.RESTART_FROM_ZERO, resumeDecision(4_096L, 200))
+        // If-Range matched: the host answers 206 and the resume appends.
+        assertEquals(ResumeAction.APPEND, resumeDecision(4_096L, 206))
+    }
+
+    @Test
     fun validatesTheExactRequestedRangeAndTotal() {
         val parsed = parseContentRange("bytes 100-199/1000")
         assertTrue(isExpectedContentRange(parsed, 100L, 199L, 1_000L))

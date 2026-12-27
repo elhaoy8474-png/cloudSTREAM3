@@ -43,6 +43,18 @@ internal fun parseContentRange(header: String?): ContentRange? {
     return ContentRange(start, end, total)
 }
 
+/**
+ * The validator to send back in If-Range on a resume: the ETag when the host gave one,
+ * else Last-Modified, else nothing. A host that does not recognise the validator answers
+ * 200 with the whole file instead of 206, which [resumeDecision] already turns into a
+ * restart from zero - so sending this is what stops a replaced file being spliced.
+ */
+internal fun ifRangeValue(etag: String, lastModified: String): String? = when {
+    etag.isNotBlank() -> etag
+    lastModified.isNotBlank() -> lastModified
+    else -> null
+}
+
 internal fun isExpectedContentRange(
     actual: ContentRange?,
     expectedStart: Long,

@@ -1518,7 +1518,13 @@ class DownloadService : Service() {
                 if (headers.keys.none { it.equals("user-agent", ignoreCase = true) }) {
                     header("User-Agent", USER_AGENT)
                 }
-                if (startOffset > 0) header("Range", "bytes=$startOffset-")
+                if (startOffset > 0) {
+                    header("Range", "bytes=$startOffset-")
+                    // A host that does not recognise the validator answers 200 with the
+                    // whole file, and resumeDecision restarts from zero instead of
+                    // appending new bytes onto an old prefix.
+                    ifRangeFor(record)?.let { header("If-Range", it) }
+                }
             }
             .build()
 
@@ -1526,6 +1532,7 @@ class DownloadService : Service() {
             if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
             val decision = resumeDecision(startOffset, response.code)
             if (decision == ResumeAction.ERROR) throw httpFailure(response.code)
+            rememberValidators(id, response, replace = startOffset == 0L)
             if (response.code == 206) {
                 val contentRange = parseContentRange(response.header("Content-Range"))
                 if (!isExpectedContentRange(contentRange, startOffset, expectedEnd = null)) {
@@ -2069,6 +2076,7 @@ class DownloadService : Service() {
         runDownloadCall(record.id, client, requestForRange(record, range)) { response ->
             if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
             if (response.code != 206) throw IOException("Range not honoured: HTTP ${response.code}")
+            rememberValidators(record.id, response, replace = false)
             val parsed = parseContentRange(response.header("Content-Range"))
             if (!isExpectedContentRange(parsed, range.start, range.end)) {
                 throw IOException("Server returned a different byte range than requested")
@@ -2094,6 +2102,31 @@ class DownloadService : Service() {
         }
     }
 
+    /**
+     * Validators seen for a file in this process. The multi-connection path learns the
+     * ETag from its first piece, and every later piece in the same run has to send it;
+     * the record carries the same value across restarts, where [ifRangeFor] falls back
+     * to it. A file replaced on the host therefore restarts instead of being spliced.
+     */
+    private val runValidators = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    private fun ifRangeFor(record: DownloadStore.Download): String? =
+        runValidators[record.id] ?: ifRangeValue(record.etag, record.lastModified)
+
+    private fun rememberValidators(id: String, response: Response, replace: Boolean) {
+        val etag = response.header("ETag").orEmpty()
+        val lastModified = response.header("Last-Modified").orEmpty()
+        val value = ifRangeValue(etag, lastModified) ?: return
+        if (replace) runValidators[id] = value else runValidators.putIfAbsent(id, value)
+        DownloadStore.update(this, id) { d ->
+            when {
+                !replace && (d.etag.isNotBlank() || d.lastModified.isNotBlank()) -> d
+                d.etag == etag && d.lastModified == lastModified -> d
+                else -> d.copy(etag = etag, lastModified = lastModified)
+            }
+        }
+    }
+
     private fun requestForRange(record: DownloadStore.Download, range: ByteRange): Request =
         Request.Builder()
             .url(record.linkUrl)
@@ -2103,6 +2136,7 @@ class DownloadService : Service() {
                     header("User-Agent", USER_AGENT)
                 }
                 header("Range", "bytes=${range.start}-${range.end}")
+                ifRangeFor(record)?.let { header("If-Range", it) }
             }
             .build()
 

@@ -127,6 +127,14 @@ object DownloadStore {
         val directPieceSize: Long = 0,
         val directTotal: Long = 0,
         /**
+         * The ETag the host gave for this file, sent back as If-Range on every resume.
+         * Without it a file that was replaced at the same URL resumed into a corrupt
+         * result: the old prefix stayed and the new bytes were appended after it.
+         */
+        val etag: String = "",
+        /** The Last-Modified fallback for hosts that send no ETag. Same job as [etag]. */
+        val lastModified: String = "",
+        /**
          * True when the host ignored a Range request and this file had to start
          * again from zero. The screen shows it so a download that jumps back to
          * 0% does not look stuck. Cleared once the file completes.
