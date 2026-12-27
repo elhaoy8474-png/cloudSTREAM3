@@ -574,6 +574,30 @@ object DownloadLocations {
     }
 
     /**
+     * Whether a file that is still downloading can be played from what is on disk. Reads
+     * only the box headers, so it is safe to call for a content:// document as well.
+     */
+    fun playableWhileDownloading(context: Context, download: DownloadStore.Download): Boolean {
+        if (download.state == DownloadStore.STATE_DONE) return true
+        val uriString = download.fileUri ?: return false
+        val boxes = runCatching {
+            if (uriString.startsWith("content://")) {
+                context.contentResolver.openInputStream(Uri.parse(uriString))?.use { stream ->
+                    com.kodastream.app.downloads.readTopLevelBoxTypes(stream)
+                }.orEmpty()
+            } else {
+                val path = Uri.parse(uriString).path ?: return@runCatching emptyList()
+                com.kodastream.app.downloads.readTopLevelBoxTypes(File(path))
+            }
+        }.getOrDefault(emptyList())
+        return com.kodastream.app.downloads.progressivePlaybackSupported(
+            fileName = download.fileName,
+            complete = false,
+            boxes = boxes,
+        )
+    }
+
+    /**
      * The name a download is written under while it is incomplete: "episode.mp4" becomes
      * "episode.part.mp4". Nothing half-written is ever visible under the name it will keep.
      */

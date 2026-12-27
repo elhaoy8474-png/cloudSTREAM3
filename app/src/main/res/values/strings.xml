@@ -1354,4 +1354,5 @@
     <string name="source_health_healthy">Healthy</string>
     <string name="source_health_degraded">Slow or failing</string>
     <string name="source_health_unavailable">Temporarily unavailable</string>
+    <string name="download_not_playable_yet">Still downloading. This file can only be played once it finishes.</string>
 </resources>

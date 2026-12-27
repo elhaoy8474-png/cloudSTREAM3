@@ -184,6 +184,12 @@ fun DownloadsScreen(
     fun play(download: Download) {
         val uri = download.fileUri
         if (uri != null && DownloadLocations.exists(context, uri)) {
+            // An MP4 with its index at the end is not playable until it is complete. Say
+            // so instead of handing the player a file that looks fine and stops.
+            if (!DownloadLocations.playableWhileDownloading(context, download)) {
+                Toast.makeText(context, R.string.download_not_playable_yet, Toast.LENGTH_LONG).show()
+                return
+            }
             val offlineSub = download.subtitleUri?.takeIf { DownloadLocations.exists(context, it) }
             onResume(
                 PlayerArgs(
