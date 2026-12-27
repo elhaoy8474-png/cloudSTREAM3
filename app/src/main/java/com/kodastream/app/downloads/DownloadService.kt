@@ -1773,7 +1773,10 @@ class DownloadService : Service() {
             runningDownloads = synchronized(active) { active.size },
         )
         val tempDir = segmentTempDir(id)
-        tempDir.deleteRecursively()
+        // Staged segments survive the run, so a drop mid-pool resumes from the first
+        // segment that is not on disk yet instead of from the last committed index.
+        HlsStage.reopen(tempDir, playlistKey)
+        HlsStage.dropBefore(tempDir, plan.startIndex)
         val keyCache = HashMap<String, ByteArray>()
         val client = clientFor(record)
         val segmentFetcher = HlsSegmentFetcher(
@@ -1859,9 +1862,16 @@ class DownloadService : Service() {
                                 val segmentIndex = scheduled++
                                 val signal = CompletableDeferred<Unit>()
                                 signals[segmentIndex] = signal
+                                if (HlsStage.hasStaged(tempDir, segmentIndex)) {
+                                    // Fetched by a run that died before it could append this one.
+                                    staged[segmentIndex] = HlsStage.stagedFile(tempDir, segmentIndex)
+                                    signal.complete(Unit)
+                                    continue
+                                }
                                 launch(Dispatchers.IO) {
                                     try {
-                                        val file = File(tempDir, segmentTempName(segmentIndex))
+                                        val temp = HlsStage.tempFile(tempDir, segmentIndex)
+                                        val file = HlsStage.stagedFile(tempDir, segmentIndex)
                                         var attempt = 0
                                         while (true) {
                                             try {
@@ -1879,8 +1889,11 @@ class DownloadService : Service() {
                                                         index = segmentIndex,
                                                         mediaSequence = mediaSequence,
                                                         keyCache = keyCache,
-                                                        file = file,
+                                                        file = temp,
                                                     )
+                                                }
+                                                if (!HlsStage.markStaged(temp, file)) {
+                                                    throw IOException("Could not stage segment $segmentIndex")
                                                 }
                                                 break
                                             } catch (e: CancellationException) {
@@ -2022,7 +2035,9 @@ class DownloadService : Service() {
                 }
             }
         } finally {
-            tempDir.deleteRecursively()
+            // Everything appended means the stage has nothing left to offer; anything
+            // short of that keeps its segments for the next attempt.
+            if (index >= segments.size) HlsStage.clear(tempDir)
         }
     }
 
