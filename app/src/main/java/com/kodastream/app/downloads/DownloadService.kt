@@ -960,6 +960,18 @@ class DownloadService : Service() {
             } catch (e: CancellationException) {
                 Log.d(TAG, "runDownload(): cancelled id=$id")
                 throw e
+            } catch (e: SpeedCollapseException) {
+                // The range is not lost: what reached the file stays there, and a fresh
+                // connection resumes from exactly that byte. Bounded so a host that always
+                // throttles still ends up parked for the normal retry path.
+                val restarts = speedRestarts.getOrDefault(id, 0) + 1
+                speedRestarts[id] = restarts
+                if (restarts > MAX_SPEED_RESTARTS) {
+                    logWarning(TAG, "runDownload(): speed collapsed $restarts times for id=$id, parking")
+                    throw e
+                }
+                logWarning(TAG, "runDownload(): speed collapsed for id=$id, reopening the same range ($restarts)")
+                continue
             } catch (e: LinkExpiredException) {
                 // Retrying this URL can never work. Ask the provider for a fresh one and
                 // carry on from the saved segment or byte offset instead of telling him
@@ -1600,6 +1612,8 @@ class DownloadService : Service() {
                         throw IOException("Storage truncated the file on open")
                     }
                     val buffer = ByteArray(512 * 1024)
+                    val speed = SpeedCollapseDetector()
+                    val transferStartedAt = System.currentTimeMillis()
                     while (true) {
                         checkAlive(job)
                         val read = input.read(buffer)
@@ -1607,6 +1621,14 @@ class DownloadService : Service() {
                         output.write(buffer, 0, read)
                         received += read
                         val now = System.currentTimeMillis()
+                        if (speed.sample(now, received - startOffset)) {
+                            // A socket that keeps dripping a few kilobytes a second is
+                            // worse than no socket: drop it and resume on a new one.
+                            throw SpeedCollapseException(
+                                (received - startOffset) * 1_000.0 /
+                                    (now - transferStartedAt).coerceAtLeast(1L),
+                            )
+                        }
                         if (now - lastPublish > 900) {
                             // The rate is measured from the bytes this loop
                             // already counts, so no extra polling is needed.
@@ -2103,13 +2125,40 @@ class DownloadService : Service() {
         }
     }
 
-    /** Fetches one byte range into [file]; throws unless the server sends exactly that range. */
+    /**
+     * Fetches one byte range into [file]; throws unless the server sends exactly that range.
+     *
+     * A connection whose speed collapses is dropped and the same range is opened again on
+     * a fresh one, up to [MAX_SPEED_RESTARTS] times for this task. Without that a throttled
+     * socket keeps the piece hostage for minutes while the watchdog waits.
+     */
     private fun fetchRangeToFile(
         client: OkHttpClient,
         record: DownloadStore.Download,
         range: ByteRange,
         file: File,
     ) {
+        var restarts = 0
+        while (true) {
+            try {
+                fetchRangeOnce(client, record, range, file)
+                return
+            } catch (e: SpeedCollapseException) {
+                restarts++
+                logWarning(TAG, "Range ${range.start}-${range.end} collapsed at ${e.bytesPerSecond.toLong()} B/s; reopening ($restarts)")
+                if (restarts > MAX_SPEED_RESTARTS) throw e
+            }
+        }
+    }
+
+    private fun fetchRangeOnce(
+        client: OkHttpClient,
+        record: DownloadStore.Download,
+        range: ByteRange,
+        file: File,
+    ) {
+        val detector = SpeedCollapseDetector()
+        val transferStartedAt = System.currentTimeMillis()
         runDownloadCall(record.id, client, requestForRange(record, range)) { response ->
             if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
             if (response.code != 206) throw IOException("Range not honoured: HTTP ${response.code}")
@@ -2132,6 +2181,11 @@ class DownloadService : Service() {
                         if (read < 0) break
                         output.write(buffer, 0, read)
                         written += read
+                        if (detector.sample(System.currentTimeMillis(), written)) {
+                            throw SpeedCollapseException(
+                                written * 1_000.0 / (System.currentTimeMillis() - transferStartedAt).coerceAtLeast(1L),
+                            )
+                        }
                     }
                 }
             }
@@ -2146,6 +2200,9 @@ class DownloadService : Service() {
      * to it. A file replaced on the host therefore restarts instead of being spliced.
      */
     private val runValidators = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** Connections re-opened for a collapsed speed, per download, for this process only. */
+    private val speedRestarts = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     private fun ifRangeFor(record: DownloadStore.Download): String? =
         runValidators[record.id] ?: ifRangeValue(record.etag, record.lastModified)
