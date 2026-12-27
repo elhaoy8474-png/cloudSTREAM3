@@ -1204,6 +1204,14 @@ private fun EpisodeRow(
 ) {
     val badge = seasonEpisodeLabel(download.season, download.episode)
     val failed = download.state == DownloadStore.STATE_FAILED
+    // A file that is still downloading can be watched when its container allows it. The
+    // check reads the box headers, so it is remembered per download rather than per frame.
+    val context = LocalContext.current
+    val playableWhileDownloading = remember(download.id, download.state) {
+        download.state != DownloadStore.STATE_DONE &&
+            DownloadLocations.playableWhileDownloading(context, download)
+    }
+    val playableNow = download.state == DownloadStore.STATE_DONE || playableWhileDownloading
     val barOrigin = if (LocalLayoutDirection.current == LayoutDirection.Rtl) {
         TransformOrigin(1f, 0.5f)
     } else {
@@ -1256,7 +1264,7 @@ private fun EpisodeRow(
                     // A finished file keeps its play button: that is the one action
                     // he uses on the completed tab. Everything else moves into the
                     // sheet, so four tiny targets never crowd the row.
-                    if (download.state == DownloadStore.STATE_DONE) {
+                    if (playableNow) {
                         RoundIcon(Icons.Rounded.PlayArrow, stringResource(R.string.play), tint = MaterialTheme.colorScheme.secondary) {
                             onPlay()
                         }
