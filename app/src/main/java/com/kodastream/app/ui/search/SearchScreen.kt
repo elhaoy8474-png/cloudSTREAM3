@@ -55,7 +55,6 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.kodastream.app.R
 import com.kodastream.app.data.AppEvents
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import com.kodastream.app.data.AppPrefs
 import com.kodastream.app.data.SearchHistoryStore
 import com.kodastream.app.engine.Engine
