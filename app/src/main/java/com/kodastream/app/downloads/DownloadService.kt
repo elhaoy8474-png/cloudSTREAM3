@@ -55,6 +55,7 @@ import okhttp3.Dispatcher
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.EOFException
 import java.io.File
 import java.io.IOException
