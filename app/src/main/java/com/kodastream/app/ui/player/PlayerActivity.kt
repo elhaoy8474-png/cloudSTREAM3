@@ -18,6 +18,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.kodastream.app.data.AppPrefs
+import com.kodastream.app.data.PlayheadPosition
 import com.kodastream.app.data.DownloadLocations
 import com.kodastream.app.data.DownloadStore
 import com.kodastream.app.data.HistoryStore
@@ -157,6 +158,9 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        // Playback is over: the queue must not stay held back by a playhead that no
+        // longer exists.
+        PlayheadPosition.clear()
         handler.removeCallbacks(progressTicker)
         handler.removeCallbacks(hideBars)
         HistoryStore.flush(this)
@@ -232,6 +236,13 @@ class PlayerActivity : AppCompatActivity() {
         val base = args.history ?: return
 
         val resumeKey = episode.resumeKey ?: base.resumeKey
+        // A local file that is still downloading: tell the queue where he is watching, so
+        // the other downloads stop competing for the link while he is on it.
+        PlayheadPosition.publish(
+            downloadId = resumeKey.takeIf { it.startsWith("local|") }?.removePrefix("local|"),
+            positionMs = position,
+            durationMs = duration,
+        )
         // The player hands movies the synthetic coordinates 0/0; the details page keys a
         // movie as null/null. Normalize before anything is persisted so both agree.
         val queueEpisode = args.queue?.episodes?.firstOrNull { it.index == episode.index }

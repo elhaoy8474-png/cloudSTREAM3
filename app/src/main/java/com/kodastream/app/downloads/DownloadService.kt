@@ -25,6 +25,7 @@ import com.kodastream.app.R
 import com.kodastream.app.data.AppPrefs
 import com.kodastream.app.data.DownloadLocations
 import com.kodastream.app.data.DownloadStore
+import com.kodastream.app.data.PlayheadPosition
 import com.kodastream.app.data.TransferPriority
 import com.kodastream.app.engine.AppBootstrap
 import com.kodastream.app.engine.Engine
@@ -734,7 +735,16 @@ class DownloadService : Service() {
                 // breaker is opened by parkForRetry for overload and network failures; the
                 // old pump ignored it, so every other episode walked straight into the same
                 // dead server and the queue looked like it was stopping and starting.
-                val hostReady = queuedItems.filter { hostReadyAt(it.linkUrl) <= now }
+                // While he is watching a file that is still downloading, nothing else
+                // starts: the episode in front of him gets the whole link instead of
+                // splitting it with a queue he is not looking at.
+                val watchedId = PlayheadPosition.active()
+                val startable = if (watchedId != null) {
+                    queuedItems.filter { it.id == watchedId }
+                } else {
+                    queuedItems
+                }
+                val hostReady = startable.filter { hostReadyAt(it.linkUrl) <= now }
                 if (hostReady.size < queuedItems.size) {
                     Log.d(
                         TAG,
