@@ -18,6 +18,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.kodastream.app.R
 import com.kodastream.app.manga.MangaPrefs
+import com.kodastream.app.data.TransferPriority
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -40,6 +41,13 @@ class MangaDownloadWorker(
             return Result.retry()
         }
 
+        // A video download the user started outranks the chapter queue: it runs in the
+        // background and can wait, while he is watching the episode's progress bar.
+        if (TransferPriority.userWaiting) {
+            manager.pause()
+            return Result.retry()
+        }
+
         if (!manager.startDirect()) {
             // Another worker may still own a running downloader; let it stop
             // before taking over instead of leaving the queue paused.
@@ -56,6 +64,12 @@ class MangaDownloadWorker(
             while (issue == null && manager.isRunning.value) {
                 delay(1_000)
                 issue = networkIssue()
+                // He started a video download while this queue was running: give way
+                // instead of splitting the link between the two.
+                if (issue == null && TransferPriority.userWaiting) {
+                    withContext(NonCancellable) { manager.pause() }
+                    return Result.retry()
+                }
             }
         } finally {
             if (manager.isRunning.value && (issue != null || isStopped)) {

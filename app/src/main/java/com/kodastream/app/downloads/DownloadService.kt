@@ -25,6 +25,7 @@ import com.kodastream.app.R
 import com.kodastream.app.data.AppPrefs
 import com.kodastream.app.data.DownloadLocations
 import com.kodastream.app.data.DownloadStore
+import com.kodastream.app.data.TransferPriority
 import com.kodastream.app.engine.AppBootstrap
 import com.kodastream.app.engine.Engine
 import android.util.Log
@@ -766,6 +767,7 @@ class DownloadService : Service() {
                         )
                     }
                     active[download.id] = scope.launch {
+                        TransferPriority.userDownloadStarted()
                         try {
                             runDownload(download.id)
                         } catch (e: CancellationException) {
@@ -786,6 +788,7 @@ class DownloadService : Service() {
                                 )
                             }
                         } finally {
+                            TransferPriority.userDownloadFinished()
                             synchronized(active) {
                                 active.remove(download.id)
                             }
