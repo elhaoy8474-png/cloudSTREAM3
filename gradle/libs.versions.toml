@@ -20,7 +20,6 @@ espressoCore = "3.7.0"
 firebaseBom = "35.2.0"
 fragmentKtx = "1.8.9"
 googleServices = "4.6.0"
-crashlytics = "3.0.8"
 injekt = "1.16.1"
 instancioCore = "5.6.0"
 jacksonModuleKotlin = { strictly = "2.13.1" } # Later versions don't support minSdk <26 (Crashes on Android TV's and FireSticks)
@@ -248,8 +247,6 @@ ax-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-corou
 # Broadcast announcements: FCM messaging only, no analytics or telemetry.
 firebase-bom = { group = "com.google.firebase", name = "firebase-bom", version.ref = "firebaseBom" }
 firebase-messaging = { group = "com.google.firebase", name = "firebase-messaging" }
-# Crash reporting only; analytics stays out of the APK on purpose.
-firebase-crashlytics = { group = "com.google.firebase", name = "firebase-crashlytics" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "androidGradlePlugin" }
@@ -259,7 +256,6 @@ android-multiplatform-library = { id = "com.android.kotlin.multiplatform.library
 buildkonfig = { id = "com.codingfeline.buildkonfig", version.ref = "buildkonfigGradlePlugin" }
 dokka = { id = "org.jetbrains.dokka", version.ref = "dokkaGradlePlugin" }
 google-services = { id = "com.google.gms.google-services", version.ref = "googleServices" }
-firebase-crashlytics = { id = "com.google.firebase.crashlytics", version.ref = "crashlytics" }
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm" , version.ref = "kotlinGradlePlugin" }
 kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlinGradlePlugin" }
 kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlinGradlePlugin" }
