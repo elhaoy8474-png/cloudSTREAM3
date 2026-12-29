@@ -7,7 +7,6 @@ plugins {
     alias(libs.plugins.compose.compiler)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.google.services)
-    alias(libs.plugins.firebase.crashlytics)
 }
 
 val javaTarget = JvmTarget.fromTarget(libs.versions.jvmTarget.get())
@@ -157,9 +156,6 @@ dependencies {
     // ---- Broadcast announcements (FCM topic only; no token registry) ----
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.messaging)
-    // Crashes report themselves to Crashlytics. Same Firebase project as the
-    // announcements above, so the existing google-services.json already covers it.
-    implementation(libs.firebase.crashlytics)
 
     // ---- The CloudStream engine (MainAPI, extractors, networking) ----
     implementation(project(":library"))
