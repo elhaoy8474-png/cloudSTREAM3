@@ -579,8 +579,10 @@ class DownloadService : Service() {
                 // still on screen from an older build can fire it, and one tap must never
                 // destroy files. It now stops the queue the way Pause all does; deleting
                 // lives in the app, where it asks first.
+                // Keep them QUEUED, not PAUSED: a stale notification tap must never
+                // leave twenty files that only a manual tap can bring back.
                 Log.w(TAG, "ACTION_CANCEL_ALL: refusing to delete from an intent, stopping the queue instead")
-                stopEverything("cancel all from an intent", keepQueued = false)
+                stopEverything("cancel all from an intent", keepQueued = true)
             }
 
             // START and a sticky restart both fall through to the pump, which
@@ -1491,9 +1493,11 @@ class DownloadService : Service() {
         var startOffset = if (resume) DownloadLocations.fileLength(this, uri) else 0L
 
         val client = clientFor(record)
-        val connections = effectiveConnections(
-            configured = directConcurrency(AppPrefs.downloadSegmentConcurrency(this)),
-            runningDownloads = synchronized(active) { active.size },
+        val connections = directConcurrency(
+            fileConnections(
+                budget = AppPrefs.downloadSegmentConcurrency(this),
+                runningDownloads = synchronized(active) { active.size },
+            ),
         )
         if (connections > 1) {
             // One small range request decides whether this server can serve the
@@ -1820,9 +1824,11 @@ class DownloadService : Service() {
         // the appender writes, so the network stays busy through an append and
         // the append never waits for a segment that is still in flight.
         markStage(id, "segments")
-        val concurrency = effectiveConnections(
-            configured = segmentConcurrency(AppPrefs.downloadSegmentConcurrency(this)),
-            runningDownloads = synchronized(active) { active.size },
+        val concurrency = segmentConcurrency(
+            fileConnections(
+                budget = AppPrefs.downloadSegmentConcurrency(this),
+                runningDownloads = synchronized(active) { active.size },
+            ),
         )
         val tempDir = segmentTempDir(id)
         // Staged segments survive the run, so a drop mid-pool resumes from the first
@@ -2471,6 +2477,13 @@ class DownloadService : Service() {
         }
     }
 
+    /** A collision-resistant file name for a download's thumbnail. */
+    private fun thumbnailName(id: String): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(id.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(32) + ".jpg"
+
     private fun downloadPoster(id: String) {
         val record = DownloadStore.find(this, id) ?: return
         try {
@@ -2478,7 +2491,9 @@ class DownloadService : Service() {
             // Thumbnails live in the app's own storage; the user's download
             // folder holds only video files.
             val dir = File(filesDir, "download_posters").apply { mkdirs() }
-            val file = File(dir, "${record.id.hashCode()}.jpg")
+            // id.hashCode() collides across records, so two episodes could share one
+            // thumbnail file and one would overwrite the other's poster.
+            val file = File(dir, thumbnailName(record.id))
             file.writeBytes(bytes)
             DownloadStore.update(this, id) { it.copy(posterUri = Uri.fromFile(file).toString()) }
         } catch (_: Throwable) {
@@ -2837,8 +2852,20 @@ internal data class ByteRange(val start: Long, val end: Long) {
  * with 502s then looks "overloaded" to a queue that caused it itself. While more than one
  * download is running, each keeps to a single connection.
  */
-internal fun effectiveConnections(configured: Int, runningDownloads: Int): Int =
-    if (runningDownloads > 1) 1 else configured.coerceAtLeast(1)
+/**
+ * How many sockets one file may use, given the total socket budget and how many files are
+ * running.
+ *
+ * The old rule dropped every file to a single connection as soon as a second file started,
+ * so four connections became one per file exactly when the queue was busy - the 100 KB/s
+ * on his screen. The budget is shared instead: four sockets over two files is two each,
+ * over four files one each, and a file that is running never gets zero.
+ */
+internal fun fileConnections(budget: Int, runningDownloads: Int): Int {
+    val total = budget.coerceAtLeast(1)
+    val files = runningDownloads.coerceAtLeast(1)
+    return (total / files).coerceAtLeast(1).coerceAtMost(total)
+}
 
 internal fun directConcurrency(configured: Int): Int =
     configured.coerceIn(1, MAX_DIRECT_CONNECTIONS)
