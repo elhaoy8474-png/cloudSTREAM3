@@ -154,6 +154,9 @@ import com.kodastream.app.data.WatchedStore
 import com.kodastream.app.downloads.DownloadService
 import com.kodastream.app.engine.Engine
 import com.kodastream.app.engine.readableMessage
+import com.kodastream.app.sources.SourceWarmer
+import com.kodastream.app.sources.toExtractorLink
+import com.kodastream.app.sources.toSubtitleFile
 import com.kodastream.app.ui.components.ErrorBox
 import com.kodastream.app.ui.components.PosterCard
 import com.kodastream.app.ui.components.RemoteImage
@@ -272,6 +275,13 @@ private fun directDataOf(response: LoadResponse): String? = when (response) {
  * point of view: the queue keeps being built after he leaves the page.
  */
 private val seasonQueueScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+/**
+ * How many episodes of the open season are resolved in the background when the
+ * page opens. The rest resolve on tap, exactly as before; a whole 40-episode
+ * season is not worth 40 extractions nobody asked for.
+ */
+private const val SOURCE_WARM_LIMIT = 8
 
 @Composable
 fun DetailsScreen(
@@ -515,6 +525,26 @@ private fun DetailsContent(
     var downloadSheet by remember { mutableStateOf<DownloadTarget?>(null) }
     var isDownloadingSeason by remember { mutableStateOf(false) }
 
+    // Resolve the servers for what he is most likely to download while he is still
+    // reading the page, so tapping Download opens on a filled server list instead of
+    // a spinner. Bounded to the season on screen, and refreshed while he stays here
+    // so a long look does not leave a stale list behind. A metered connection his
+    // own download setting is holding back is left alone.
+    val pageActive = LocalScreenActive.current
+    LaunchedEffect(response.apiName, selectedSeason, selectedDub, directData, pageActive) {
+        if (!pageActive) return@LaunchedEffect
+        while (true) {
+            if (SourceWarmer.backgroundAllowed()) {
+                val api = response.apiName
+                directData?.let { data -> SourceWarmer.warm(api, data) }
+                visibleEpisodes.take(SOURCE_WARM_LIMIT).forEach { episode ->
+                    if (episode.data.isNotBlank()) SourceWarmer.warm(api, episode.data)
+                }
+            }
+            delay(SourceWarmer.REFRESH_MS)
+        }
+    }
+
     val openWebsite: (() -> Unit)? = remember(response.url) {
         if (canOpenInBrowser(response.url)) {
             { runCatching { uriHandler.openUri(response.url) } }
@@ -662,7 +692,6 @@ private fun DetailsContent(
         // outlives the screen now, and every episode is persisted as it is queued.
         seasonQueueScope.launch {
             try {
-                val api = Engine.provider(response.apiName) ?: return@launch
                 var queued = 0
                 var fallbacks = 0
                 for ((index, episode) in episodes.withIndex()) {
@@ -670,38 +699,25 @@ private fun DetailsContent(
                     val number = episode.episode ?: index + 1
                     val id = DownloadStore.idOf(response.apiName, response.url, season, number)
                     if (DownloadStore.current(context).any { it.id == id && it.state == DownloadStore.STATE_DONE }) continue
-                    // Thread-safe for the same reason as the download card:
-                    // providers fire these callbacks from parallel extractors.
-                    val links = java.util.Collections.synchronizedList(mutableListOf<ExtractorLink>())
-                    val subs = java.util.Collections.synchronizedList(mutableListOf<SubtitleFile>())
-                    try {
-                        Engine.guarded(api.loadLinksTimeoutMs ?: 120_000L) {
-                            api.loadLinks(
-                                episode.data, false,
-                                { sub -> runCatching { subs.add(sub) } },
-                                { link -> runCatching { links.add(link) } },
-                            )
-                        }
-                    } catch (t: Throwable) {
-                        continue
-                    }
-                    val usable = synchronized(links) { links.toList() }
-                        .filter { it.type == ExtractorLinkType.VIDEO || it.type == ExtractorLinkType.M3U8 }
-                    val chosen = usable.firstOrNull { it.name.equals(preferredServer, ignoreCase = true) }
-                        ?: usable.maxByOrNull { it.quality }
+                    // The same resolved list the card and the player use: episodes the
+                    // page already warmed are queued without another extraction round.
+                    val sources = SourceWarmer.resolve(response.apiName, episode.data).getOrNull()
+                        ?: continue
+                    val chosen = sources.links.firstOrNull { it.name.equals(preferredServer, ignoreCase = true) }
+                        ?: sources.links.maxByOrNull { it.quality }
                         ?: continue
                     if (!chosen.name.equals(preferredServer, ignoreCase = true)) fallbacks++
                     val sub = if (preferredSubLang == null) {
                         null
                     } else {
-                        synchronized(subs) { subs.toList() }.firstOrNull { candidate ->
+                        sources.subtitles.map { it.toSubtitleFile() }.firstOrNull { candidate ->
                             candidate.lang.equals(preferredSubLang, ignoreCase = true) ||
                                 candidate.langTag?.startsWith(preferredSubLang, ignoreCase = true) == true
                         }
                     }
                     if (preferredSubLang != null && sub == null) fallbacks++
                     startDownload(
-                        chosen, season, number, episode.name, episode.data,
+                        chosen.toExtractorLink(), season, number, episode.name, episode.data,
                         sub?.let { listOf(it) } ?: emptyList(),
                     )
                     queued++
