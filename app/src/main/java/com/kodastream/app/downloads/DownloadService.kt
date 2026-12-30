@@ -2333,6 +2333,7 @@ class DownloadService : Service() {
 
         tempDir.deleteRecursively()
         var rate = 0L
+        val width = WindowWidth(min = 1, max = connections)
         try {
             DownloadLocations.openOutput(this, uri, append = received > 0L).use { output ->
                 if (received > 0L && DownloadLocations.fileLength(this, uri) < received) {
@@ -2340,7 +2341,10 @@ class DownloadService : Service() {
                 }
                 while (true) {
                     checkAlive(job)
-                    val ranges = (0 until connections).mapNotNull { offset ->
+                    // The window width follows the rate: a host that serves four sockets
+                    // well gets four, one that does not falls back to one, and the piece
+                    // boundaries stay fixed so resume keeps working either way.
+                    val ranges = (0 until width.width).mapNotNull { offset ->
                         pieceRange(total, pieceSize, pieceIndex + offset)
                     }
                     if (ranges.isEmpty()) break
@@ -2384,6 +2388,7 @@ class DownloadService : Service() {
                         deltaBytes = received - windowBytesBefore,
                         elapsedMs = System.currentTimeMillis() - windowStartedAt,
                     )
+                    width.observe(rate.toDouble())
                     DownloadStore.updateProgress(this, id, received, total, bytesPerSecond = rate)
                     notifyProgress()
                 }
