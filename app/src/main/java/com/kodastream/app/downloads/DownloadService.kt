@@ -2862,10 +2862,15 @@ internal data class ByteRange(val start: Long, val end: Long) {
  * over four files one each, and a file that is running never gets zero.
  */
 internal fun fileConnections(budget: Int, runningDownloads: Int): Int {
-    val total = budget.coerceAtLeast(1)
+    // One origin serves every running file here, so the sum has to stay inside what that
+    // host will take before it starts answering 502.
+    val total = budget.coerceIn(1, MAX_SOCKETS_PER_HOST)
     val files = runningDownloads.coerceAtLeast(1)
     return (total / files).coerceAtLeast(1).coerceAtMost(total)
 }
+
+/** Sockets one host will serve across every running file before it starts failing. */
+internal const val MAX_SOCKETS_PER_HOST = 4
 
 internal fun directConcurrency(configured: Int): Int =
     configured.coerceIn(1, MAX_DIRECT_CONNECTIONS)

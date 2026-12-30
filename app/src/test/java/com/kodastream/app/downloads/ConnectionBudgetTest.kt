@@ -20,7 +20,8 @@ class ConnectionBudgetTest {
     fun twoDownloadsShareTheBudgetInsteadOfDroppingToOneEach() {
         assertEquals(2, fileConnections(budget = 4, runningDownloads = 2))
         assertEquals(1, fileConnections(budget = 4, runningDownloads = 4))
-        assertEquals(2, fileConnections(budget = 8, runningDownloads = 3))
+        // A larger setting is still held to what one host will serve.
+        assertEquals(1, fileConnections(budget = 8, runningDownloads = 3))
     }
 
     @Test
