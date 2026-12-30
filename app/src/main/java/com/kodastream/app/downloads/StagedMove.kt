@@ -16,20 +16,31 @@ internal object StageBudget {
     /** Room kept back so the rest of the phone keeps working while a file lands. */
     const val CUSHION_BYTES: Long = 512L * 1024 * 1024
 
-    /** True when [free] can hold [remaining] more bytes plus the cushion. */
+    /**
+     * True when [free] can hold [remaining] bytes twice plus the cushion. The part file in
+     * private storage and the copy in his folder exist at the same time for as long as the
+     * copy runs, so asking for the size once would approve a copy that fails at the end,
+     * after the whole file was downloaded.
+     */
     fun canStage(free: Long, remaining: Long): Boolean {
         if (remaining <= 0L) return free > CUSHION_BYTES
-        if (free <= remaining) return false
-        return free - remaining >= CUSHION_BYTES
+        val needed = neededFor(remaining)
+        if (free <= needed) return false
+        return free - needed >= CUSHION_BYTES
     }
+
+    /** Room the two copies of [remaining] bytes need, without overflowing. */
+    private fun neededFor(remaining: Long): Long =
+        if (remaining > Long.MAX_VALUE / 2) Long.MAX_VALUE else remaining * 2
 
     /**
      * Why staging was refused, in the words the card shows. Null when it was not refused.
      */
     fun refusal(free: Long, remaining: Long): String? {
         if (canStage(free, remaining)) return null
-        val need = remaining + CUSHION_BYTES
-        return "Needs ${megabytes(need)} free, the phone has ${megabytes(free)}"
+        val need = neededFor(remaining)
+        val total = if (need > Long.MAX_VALUE - CUSHION_BYTES) Long.MAX_VALUE else need + CUSHION_BYTES
+        return "Needs ${megabytes(total)} free, the phone has ${megabytes(free)}"
     }
 
     private fun megabytes(bytes: Long): String {

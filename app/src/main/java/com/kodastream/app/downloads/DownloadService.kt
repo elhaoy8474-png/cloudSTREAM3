@@ -1490,7 +1490,30 @@ class DownloadService : Service() {
             DownloadStore.update(this, id) { d -> d.copy(partName = target.partName) }
         }
         markStage(id, "transfer")
-        var startOffset = if (resume) DownloadLocations.fileLength(this, uri) else 0L
+        // Where the bytes go, and from which byte. Staging in app-private storage is what
+        // makes exact resume and a verified file possible; when the phone cannot hold the
+        // file twice for the moment of the copy, the transfer writes to his folder exactly
+        // as before and says why.
+        val stages = stageStore()
+        val stagedFile = stages.partFile(id)
+        val stagePlan = StagePlanner.plan(
+            free = DownloadLocations.freeBytes(this),
+            remaining = if (record.totalBytes > 0) {
+                (record.totalBytes - record.receivedBytes).coerceAtLeast(0L)
+            } else {
+                0L
+            },
+            stagedLength = if (stagedFile.isFile) stagedFile.length() else 0L,
+            recordedBytes = record.receivedBytes,
+            directLength = DownloadLocations.fileLength(this, uri),
+        )
+        stagePlan.refusal?.let { logWarning(TAG, "Staging refused for id=$id: $it") }
+        var sink: TransferTarget = StagePlanner.target(stagePlan, stagedFile) { SafTarget(this, uri) }
+        if (stagePlan.truncateTo > 0L) {
+            // A tail past the byte we can prove was never confirmed: cut it off.
+            runCatching { sink.truncate(stagePlan.truncateTo) }
+        }
+        var startOffset = if (resume) stagePlan.startOffset else 0L
 
         val client = clientFor(record)
         val connections = directConcurrency(
@@ -1514,7 +1537,7 @@ class DownloadService : Service() {
                     downloadDirectSegmented(
                         id = id,
                         job = job,
-                        uri = uri,
+                        target = sink,
                         record = record,
                         pool = pool,
                         total = probe.total,
@@ -1537,9 +1560,12 @@ class DownloadService : Service() {
                     }
                     false
                 }
-                if (finished) return
+                if (finished) {
+                    publishIfStaged(id, stagePlan, stagedFile, stages, uri, expected = 0L)
+                    return
+                }
                 // Whatever reached the file is a valid prefix; carry on from it.
-                startOffset = DownloadLocations.fileLength(this, uri)
+                startOffset = sink.length
                 DownloadStore.update(this, id) { d -> d.copy(receivedBytes = startOffset) }
             }
         }
@@ -1592,6 +1618,13 @@ class DownloadService : Service() {
                 DownloadLocations.delete(this, uri)
                 val again = DownloadLocations.ensureTarget(this, record, fresh = true)
                 uri = again.uri ?: throw TargetFileException(again.failure)
+                // The host ignored the range, so the file starts again. A staged part is
+                // cut to nothing; a folder target has a new document behind it.
+                if (stagePlan.staged) {
+                    runCatching { sink.truncate(0L) }
+                } else {
+                    sink = SafTarget(this, uri)
+                }
                 if (again.partName.isNotBlank()) {
                     DownloadStore.update(this, id) { d -> d.copy(partName = again.partName) }
                 }
@@ -1613,10 +1646,14 @@ class DownloadService : Service() {
                 else -> 0L
             }
 
-            // Enough room? When the size is unknown, demand a 100MB cushion.
-            val free = DownloadLocations.freeBytes(this)
-            val remaining = if (total > 0) total - startOffset else 100L * 1024 * 1024
-            if (DownloadLocations.shouldBlockForSpace(free, remaining)) throw NotEnoughSpaceException()
+            // Enough room? When the size is unknown, demand a 100MB cushion. A staged
+            // transfer has already passed the stricter check, which asks for the file
+            // twice, so it is not asked again here.
+            if (!stagePlan.staged) {
+                val free = DownloadLocations.freeBytes(this)
+                val remaining = if (total > 0) total - startOffset else 100L * 1024 * 1024
+                if (DownloadLocations.shouldBlockForSpace(free, remaining)) throw NotEnoughSpaceException()
+            }
 
             DownloadStore.update(this, id) { d ->
                 d.copy(fileUri = uri, receivedBytes = startOffset, totalBytes = total)
@@ -1628,10 +1665,10 @@ class DownloadService : Service() {
             var lastPublishBytes = startOffset
             var rate = 0L
             try {
-                DownloadLocations.openOutput(this, uri, append = startOffset > 0).use { output ->
+                sink.open(append = startOffset > 0).use { output ->
                     // An append stream that truncated on open would splice the tail of the
                     // file over its own head; check the length the file really has now.
-                    if (startOffset > 0 && DownloadLocations.fileLength(this, uri) < startOffset) {
+                    if (startOffset > 0 && sink.length < startOffset) {
                         throw IOException("Storage truncated the file on open")
                     }
                     val buffer = ByteArray(512 * 1024)
@@ -1671,15 +1708,14 @@ class DownloadService : Service() {
             } catch (t: Throwable) {
                 // Persist exactly what reached the file so the retry resumes
                 // there instead of losing the last progress tick.
-                DownloadStore.update(this, id) { d ->
-                    d.copy(receivedBytes = DownloadLocations.fileLength(this@DownloadService, uri))
-                }
+                DownloadStore.update(this, id) { d -> d.copy(receivedBytes = sink.length) }
                 throw t
             }
             // A short body must retry, not pass as a finished download.
             if (contentLength >= 0 && received < startOffset + contentLength) {
                 throw IOException("Incomplete download: $received/${startOffset + contentLength} bytes")
             }
+            publishIfStaged(id, stagePlan, stagedFile, stages, uri, expected = received)
             DownloadStore.updateProgress(this, id, received, total)
         }
     }
@@ -2291,7 +2327,7 @@ class DownloadService : Service() {
     private suspend fun downloadDirectSegmented(
         id: String,
         job: Job?,
-        uri: String,
+        target: TransferTarget,
         record: DownloadStore.Download,
         pool: OkHttpClient,
         total: Long,
@@ -2300,7 +2336,7 @@ class DownloadService : Service() {
     ): Boolean {
         val pieceSize = directPieceSize(total, connections)
         if (pieceSize <= 0L) return false
-        val actual = DownloadLocations.fileLength(this, uri)
+        val actual = target.length
         val plan = planDirectResume(
             recordedPieces = record.directPieces,
             recordedOffset = record.directPieceOffset,
@@ -2315,7 +2351,7 @@ class DownloadService : Service() {
             throw NotEnoughSpaceException()
         }
 
-        if (actual != plan.truncateTo) DownloadLocations.truncate(this, uri, plan.truncateTo)
+        if (actual != plan.truncateTo) target.truncate(plan.truncateTo)
         var received = plan.truncateTo
         var pieceIndex = plan.startPiece
         DownloadStore.update(this, id) { d ->
@@ -2335,8 +2371,8 @@ class DownloadService : Service() {
         var rate = 0L
         val width = WindowWidth(min = 1, max = connections)
         try {
-            DownloadLocations.openOutput(this, uri, append = received > 0L).use { output ->
-                if (received > 0L && DownloadLocations.fileLength(this, uri) < received) {
+            target.open(append = received > 0L).use { output ->
+                if (received > 0L && target.length < received) {
                     throw IOException("Storage truncated the file on open")
                 }
                 while (true) {
@@ -2401,6 +2437,50 @@ class DownloadService : Service() {
         if (received != total) throw IOException("Incomplete download: $received/$total bytes")
         DownloadStore.updateProgress(this, id, received, total)
         return true
+    }
+
+    /** Private staging: the file is assembled here before it reaches his folder. */
+    private fun stageStore(): StageStore = StageStore(File(filesDir, "staging"))
+
+    /**
+     * Moves a staged file into his folder: copy, check what the folder really holds, and
+     * only then drop the private copy. A short or failed copy keeps the staged file, so the
+     * download is still there to retry instead of being lost. [expected] 0 means the file's
+     * own length is the truth.
+     */
+    private fun publishIfStaged(
+        id: String,
+        plan: StagePlanner.Plan,
+        stagedFile: File,
+        stages: StageStore,
+        uri: String,
+        expected: Long,
+    ) {
+        if (!plan.staged) return
+        markStage(id, "publish")
+        val want = if (expected > 0L) expected else stagedFile.length()
+        when (
+            val outcome = StagedMove.publish(
+                source = stagedFile,
+                expected = want,
+                open = { DownloadLocations.openOutput(this, uri, append = false) },
+                lengthOfTarget = { DownloadLocations.fileLength(this, uri) },
+            )
+        ) {
+            is StagedMove.Outcome.Published -> {
+                stages.clear(id)
+                DownloadStore.update(this, id) { d ->
+                    d.copy(
+                        receivedBytes = outcome.bytes,
+                        directPieces = 0,
+                        directPieceOffset = 0L,
+                        directPieceSize = 0L,
+                        directTotal = 0L,
+                    )
+                }
+            }
+            is StagedMove.Outcome.Failed -> throw IOException(outcome.reason)
+        }
     }
 
     /** Where parallel segments wait before they are appended in order. */
