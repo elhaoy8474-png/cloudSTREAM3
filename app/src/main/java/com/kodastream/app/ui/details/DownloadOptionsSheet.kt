@@ -57,6 +57,9 @@ import com.kodastream.app.R
 import com.kodastream.app.data.AppPrefs
 import com.kodastream.app.data.DownloadStore
 import com.kodastream.app.engine.Engine
+import com.kodastream.app.sources.SourceWarmer
+import com.kodastream.app.sources.toExtractorLink
+import com.kodastream.app.sources.toSubtitleFile
 import com.lagradost.cloudstream3.Episode
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -180,8 +183,9 @@ fun DownloadOptionsSheet(
         }
     }
 
-    // The same server extraction the player runs. Season mode probes the
-    // first episode; every episode is matched individually at confirm time.
+    // The same server extraction the player runs, read from the list the detail
+    // page resolved while he was still on it. Season mode probes the first
+    // episode; every episode is matched individually at confirm time.
     LaunchedEffect(target, retryTick) {
         state = SheetState.Loading
         val api = Engine.provider(apiName)
@@ -193,32 +197,31 @@ fun DownloadOptionsSheet(
             state = SheetState.Failed
             return@LaunchedEffect
         }
-        // Providers resolve their extractors in parallel and invoke these
-        // callbacks from several threads at once - the same reason the
-        // player keeps its link list in a thread-safe state flow. A plain
-        // list here corrupts and kills the app from the extension's thread.
-        val links = java.util.Collections.synchronizedList(mutableListOf<ExtractorLink>())
-        val subs = java.util.Collections.synchronizedList(mutableListOf<SubtitleFile>())
-        try {
-            Engine.guarded(api.loadLinksTimeoutMs ?: 120_000L) {
-                api.loadLinks(
-                    probeData, false,
-                    { sub -> runCatching { subs.add(sub) } },
-                    { link -> runCatching { links.add(link) } },
-                )
+        // A list already in memory draws on the card's first frame. Retry is the
+        // exception: he asked for the servers again, so it goes back to the source.
+        if (retryTick == 0) {
+            val warm = SourceWarmer.peek(apiName, probeData)
+            if (warm != null) {
+                val warmLinks = warm.links.map { it.toExtractorLink() }
+                if (warmLinks.isNotEmpty()) {
+                    state = SheetState.Ready(
+                        links = warmLinks,
+                        subtitles = warm.subtitles.map { it.toSubtitleFile() },
+                    )
+                    return@LaunchedEffect
+                }
             }
-        } catch (t: Throwable) {
+        }
+        val sources = SourceWarmer.resolve(apiName, probeData, useCache = retryTick == 0)
+            .getOrNull()
+        if (sources == null || sources.links.isEmpty()) {
             state = SheetState.Failed
             return@LaunchedEffect
         }
-        // Snapshot: late extractors may keep appending after loadLinks
-        // returned, so the card never iterates the live lists.
-        val linkSnapshot = synchronized(links) { links.toList() }
-        val subSnapshot = synchronized(subs) { subs.toList() }
-        val usable = linkSnapshot
-            .filter { it.type == ExtractorLinkType.VIDEO || it.type == ExtractorLinkType.M3U8 }
-            .sortedByDescending { it.quality }
-        state = if (usable.isEmpty()) SheetState.Failed else SheetState.Ready(usable, subSnapshot)
+        state = SheetState.Ready(
+            links = sources.links.map { it.toExtractorLink() },
+            subtitles = sources.subtitles.map { it.toSubtitleFile() },
+        )
     }
 
     // Preselect once the list lands.

@@ -2,7 +2,11 @@ package com.kodastream.app.ui.player
 
 import android.net.Uri
 import com.kodastream.app.engine.Engine
+import com.kodastream.app.sources.SourceWarmer
+import com.kodastream.app.sources.toExtractorLink
+import com.kodastream.app.sources.toSubtitleFile
 import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.ui.player.ExtractorUri
 import com.lagradost.cloudstream3.ui.player.PlayerSubtitleHelper
 import com.lagradost.cloudstream3.ui.player.SubtitleData
@@ -50,13 +54,48 @@ class KodaPlayerGenerator(
         val provider = Engine.provider(episode.apiName)
             ?: throw IllegalStateException("Provider \"${episode.apiName}\" is not loaded")
 
-        return Engine.guarded(provider.loadLinksTimeoutMs ?: 120_000L) {
+        // A list resolved moments ago - by the detail page, the download card, or
+        // this player a minute earlier - is used as it is, so playback starts
+        // without waiting on the extractors again. A reload (clearCache), a cast
+        // and any miss fall through to the live resolve below.
+        if (!clearCache && !isCasting) {
+            val warm = SourceWarmer.peek(episode.apiName, episode.data)
+            if (warm != null && warm.links.isNotEmpty()) {
+                warm.subtitles.forEach { subtitle ->
+                    subtitleCallback(PlayerSubtitleHelper.getSubtitleData(subtitle.toSubtitleFile()))
+                }
+                warm.links.forEach { link -> callback(link.toExtractorLink() to null) }
+                return true
+            }
+        }
+
+        // Thread-safe for the same reason the download card is: providers fire
+        // these callbacks from several extractor threads at once.
+        val resolved = java.util.Collections.synchronizedList(mutableListOf<ExtractorLink>())
+        val resolvedSubs = java.util.Collections.synchronizedList(mutableListOf<SubtitleFile>())
+        val loaded = Engine.guarded(provider.loadLinksTimeoutMs ?: 120_000L) {
             provider.loadLinks(
                 episode.data,
                 isCasting,
-                { file -> subtitleCallback(PlayerSubtitleHelper.getSubtitleData(file)) },
-                { link -> callback(link to null) },
+                { file ->
+                    runCatching { resolvedSubs.add(file) }
+                    subtitleCallback(PlayerSubtitleHelper.getSubtitleData(file))
+                },
+                { link ->
+                    runCatching { resolved.add(link) }
+                    callback(link to null)
+                },
             )
         }.getOrThrow()
+
+        // Keep what the player just resolved, so the download card for the same
+        // episode opens without another extraction round.
+        SourceWarmer.remember(
+            episode.apiName,
+            episode.data,
+            synchronized(resolved) { resolved.toList() },
+            synchronized(resolvedSubs) { resolvedSubs.toList() },
+        )
+        return loaded
     }
 }
