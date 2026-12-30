@@ -35,7 +35,7 @@ class StageStoreTest {
     fun aCorruptStateReadsAsNullInsteadOfCrashing() {
         val dir = folder.newFolder("stage3")
         val store = StageStore(dir)
-        store.stateFile("ep1").writeText("{not json")
+        store.stateFile("ep1").writeText("this is not a state file")
         assertNull(store.read("ep1"))
     }
 

@@ -1,6 +1,5 @@
 package com.kodastream.app.downloads
 
-import org.json.JSONObject
 import java.io.File
 
 /**
@@ -47,17 +46,22 @@ internal class StageStore(private val dir: File) {
         val file = stateFile(id)
         if (!file.isFile) return null
         return runCatching {
-            val json = JSONObject(file.readText())
+            val values = file.readLines()
+                .mapNotNull { line ->
+                    val at = line.indexOf('=')
+                    if (at <= 0) null else line.substring(0, at) to line.substring(at + 1)
+                }
+                .toMap()
             StageState(
-                bytes = json.optLong("bytes"),
-                pieces = json.optInt("pieces"),
-                pieceSize = json.optLong("pieceSize"),
-                total = json.optLong("total"),
-                hlsSegment = json.optInt("hlsSegment"),
-                playlistKey = json.optString("playlistKey"),
-                etag = json.optString("etag"),
-                lastModified = json.optString("lastModified"),
-                updatedAt = json.optLong("updatedAt"),
+                bytes = values["bytes"]?.toLongOrNull() ?: return null,
+                pieces = values["pieces"]?.toIntOrNull() ?: 0,
+                pieceSize = values["pieceSize"]?.toLongOrNull() ?: 0L,
+                total = values["total"]?.toLongOrNull() ?: 0L,
+                hlsSegment = values["hlsSegment"]?.toIntOrNull() ?: 0,
+                playlistKey = values["playlistKey"].orEmpty(),
+                etag = values["etag"].orEmpty(),
+                lastModified = values["lastModified"].orEmpty(),
+                updatedAt = values["updatedAt"]?.toLongOrNull() ?: 0L,
             )
         }.getOrNull()
     }
@@ -67,25 +71,28 @@ internal class StageStore(private val dir: File) {
         if (!dir.exists() && !dir.mkdirs()) return false
         val target = stateFile(id)
         val temp = File(dir, "${target.name}.tmp")
-        val json = JSONObject()
-            .put("bytes", state.bytes)
-            .put("pieces", state.pieces)
-            .put("pieceSize", state.pieceSize)
-            .put("total", state.total)
-            .put("hlsSegment", state.hlsSegment)
-            .put("playlistKey", state.playlistKey)
-            .put("etag", state.etag)
-            .put("lastModified", state.lastModified)
-            .put("updatedAt", state.updatedAt)
+        // A flat key=value file: no parser dependency, nothing to get wrong in a unit test,
+        // and the whole thing is one short line per field.
+        val body = buildString {
+            append("bytes=").append(state.bytes).append('\n')
+            append("pieces=").append(state.pieces).append('\n')
+            append("pieceSize=").append(state.pieceSize).append('\n')
+            append("total=").append(state.total).append('\n')
+            append("hlsSegment=").append(state.hlsSegment).append('\n')
+            append("playlistKey=").append(state.playlistKey).append('\n')
+            append("etag=").append(state.etag).append('\n')
+            append("lastModified=").append(state.lastModified).append('\n')
+            append("updatedAt=").append(state.updatedAt).append('\n')
+        }
         return runCatching {
             temp.outputStream().use { out ->
-                out.write(json.toString().toByteArray(Charsets.UTF_8))
+                out.write(body.toByteArray(Charsets.UTF_8))
                 out.flush()
                 out.fd.sync()
             }
             if (!temp.renameTo(target)) {
                 // A provider that refuses the rename still must not lose the state.
-                target.writeText(json.toString())
+                target.writeText(body)
                 temp.delete()
             }
             true
