@@ -1733,6 +1733,23 @@ class DownloadService : Service() {
             DownloadStore.update(this, id) { d -> d.copy(partName = target.partName) }
         }
 
+        // The same rule the direct paths use: assemble the file in private storage when
+        // the phone can hold it twice for the length of the copy, otherwise write to his
+        // folder as before. A playlist does not state its size, so the budget can only ask
+        // for the cushion; running out mid-stream is handled the same way either way.
+        val stages = stageStore()
+        val stagedFile = stages.partFile(id)
+        val stagePlan = StagePlanner.plan(
+            free = DownloadLocations.freeBytes(this),
+            remaining = 0L,
+            stagedLength = if (stagedFile.isFile) stagedFile.length() else 0L,
+            recordedBytes = record.hlsSegmentOffset,
+            directLength = DownloadLocations.fileLength(this, uri),
+        )
+        stagePlan.refusal?.let { logWarning(TAG, "Staging refused for id=$id: $it") }
+        val sink: TransferTarget = StagePlanner.target(stagePlan, stagedFile) { SafTarget(this, uri) }
+        if (stagePlan.truncateTo > 0L) runCatching { sink.truncate(stagePlan.truncateTo) }
+
         markStage(id, "playlist")
         val playlistUrl = record.linkUrl
         var text = fetchText(playlistUrl, record)
@@ -1824,7 +1841,7 @@ class DownloadService : Service() {
             planHlsResume(
                 committedSegment = record.hlsSegment,
                 committedOffset = record.hlsSegmentOffset,
-                actualLength = DownloadLocations.fileLength(this, uri),
+                actualLength = sink.length,
             )
         } else if (resume) {
             // The provider handed back a different playlist: the saved segment is not the
@@ -1840,8 +1857,8 @@ class DownloadService : Service() {
         var receivedBytes = plan.truncateTo
         var initDone = record.hlsInitWritten && !plan.rewriteInit && plan.truncateTo > 0L
         if (resume) {
-            if (DownloadLocations.fileLength(this, uri) != plan.truncateTo) {
-                DownloadLocations.truncate(this, uri, plan.truncateTo)
+            if (sink.length != plan.truncateTo) {
+                sink.truncate(plan.truncateTo)
             }
             DownloadStore.update(this, id) { d ->
                 d.copy(
@@ -1909,11 +1926,11 @@ class DownloadService : Service() {
 
         var rate = 0L
         try {
-            DownloadLocations.openOutput(this, uri, append = plan.truncateTo > 0L).use { output ->
+            sink.open(append = plan.truncateTo > 0L).use { output ->
                 // A provider that opens an append stream by truncating the file would
                 // leave a short file that still looks whole. Check before writing.
-                if (plan.truncateTo > 0L && DownloadLocations.fileLength(this, uri) < plan.truncateTo) {
-                    throw IOException("Storage truncated the file on open (${DownloadLocations.fileLength(this, uri)} of ${plan.truncateTo})")
+                if (plan.truncateTo > 0L && sink.length < plan.truncateTo) {
+                    throw IOException("Storage truncated the file on open (${sink.length} of ${plan.truncateTo})")
                 }
                 if (initUrl != null && !initDone && index == 0) {
                     checkAlive(job)
@@ -2141,6 +2158,9 @@ class DownloadService : Service() {
             // short of that keeps its segments for the next attempt.
             if (index >= segments.size) HlsStage.clear(tempDir)
         }
+        // Whole: copy it into his folder, check what the folder holds, then drop the
+        // private copy. A short copy keeps the staged file so nothing is lost.
+        publishIfStaged(id, stagePlan, stagedFile, stages, uri, expected = receivedBytes)
     }
 
     /** Where the pieces of a multi-connection direct download wait for their turn. */
