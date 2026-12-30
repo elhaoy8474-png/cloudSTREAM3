@@ -65,6 +65,10 @@ internal class SourceWarmEngine(
             withContext(Dispatchers.IO) { cache.peek(request.key) }?.let { stored ->
                 return Result.success(stored.toResolved())
             }
+            // A warm that was already in flight can land while the disk is read.
+            // Without this second look we would ask the provider again for a list
+            // that arrived a moment ago, which is the tap-after-warm double load.
+            cache.inMemory(request.key)?.let { return Result.success(it.toResolved()) }
         }
         val job = inflight[request.key] ?: run {
             val created = newJob(request, request.key, foregroundGate)
