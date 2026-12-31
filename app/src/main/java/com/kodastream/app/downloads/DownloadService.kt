@@ -103,14 +103,6 @@ class DownloadService : Service() {
 
         /** How many fresh links one run may ask the provider for before it gives up. */
         private const val MAX_LINK_REFRESHES = 3
-        /**
-         * How many times one run may throw the partial file away and start again
-         * from zero. This is the last resort, after every resume and retry has
-         * failed: a download that lost hours to a dead phone or a long outage is
-         * still better finished from the start than sitting at 40 percent forever.
-         */
-        private const val MAX_FULL_RESTARTS = 2
-
         /** A provider call for a fresh link must not hold the queue for minutes. */
         private const val REFRESH_TIMEOUT_MS = 60_000L
 
@@ -131,13 +123,11 @@ class DownloadService : Service() {
         /** How often the watchdog looks at the downloads that are supposed to be running. */
         private const val WATCHDOG_INTERVAL_MS = 15_000L
         /** A download that has written nothing at all in this long is stuck, not slow. */
-        private const val FIRST_BYTE_DEADLINE_MS = 90_000L
+        private const val FIRST_BYTE_DEADLINE_MS = 5L * 60L * 1_000L
         /** A download with bytes that has not advanced in this long is stuck. */
         private const val STALL_DEADLINE_MS = 5L * 60L * 1_000L
         /** How many times a stuck download is pulled back into the queue before it fails. */
         private const val STALL_STRIKES_LIMIT = 3
-        /** Consecutive network failures before a download stops retrying by itself. */
-        private const val NETWORK_STRIKES_LIMIT = 10
         /** Wall-clock bound on one provider or storage call. */
         private const val EXTERNAL_CALL_DEADLINE_MS = 45_000L
 
@@ -205,8 +195,6 @@ class DownloadService : Service() {
     private val downloadCalls = DownloadCalls()
     /** How many times the watchdog has pulled a stuck download back into the queue. */
     private val stallStrikes = HashMap<String, Int>()
-    /** Consecutive network failures per download, kept across parks. */
-    private val networkStrikes = HashMap<String, Int>()
     private lateinit var notifications: NotificationManager
     private var lastNotificationAt = 0L
     private var lastNotificationSignature: String? = null
@@ -555,6 +543,13 @@ class DownloadService : Service() {
                         // still writing into it, so the removal waits for the job.
                         scope.launch {
                             runCatching { job?.join() }
+                            val staged = stageStore().partFile(id)
+                            val marker = publishMarker(staged)
+                            if (marker.isFile) DownloadLocations.delete(this@DownloadService, marker.readText())
+                            marker.delete()
+                            stageStore().clear(id)
+                            directTempDir(id).deleteRecursively()
+                            segmentTempDir(id).deleteRecursively()
                             record?.let { d ->
                                 DownloadLocations.delete(this@DownloadService, d.fileUri)
                                 DownloadLocations.delete(this@DownloadService, d.posterUri)
@@ -570,6 +565,8 @@ class DownloadService : Service() {
             ACTION_RETRY -> {
                 id?.let {
                     DownloadStore.updateState(this, it, DownloadStore.STATE_QUEUED)
+                    // Retry asks the provider for a fresh link.
+                    DownloadStore.update(this, it) { d -> d.copy(linkRefreshedAt = 0L) }
                     touchProgress(it)
                 }
                 requestPump()
@@ -714,10 +711,7 @@ class DownloadService : Service() {
                         it.state == DownloadStore.STATE_DOWNLOADING ||
                             // A pause the app made itself (a stale intent, a stop that was
                             // not his) is unfinished work. His own pause is never undone.
-                            (it.state == DownloadStore.STATE_PAUSED && !it.pausedByUser) ||
-                            (it.state == DownloadStore.STATE_FAILED &&
-                                (it.failureKind == DownloadStore.FAILURE_NETWORK ||
-                                    it.failureKind == DownloadStore.FAILURE_TIMEOUT))
+                            (it.state == DownloadStore.STATE_PAUSED && !it.pausedByUser)
                         )
                 }
                 .forEach { DownloadStore.updateState(this, it.id, DownloadStore.STATE_QUEUED) }
@@ -861,44 +855,16 @@ class DownloadService : Service() {
         }
     }
 
-    /**
-     * Throws the partial work away: the file, the staged pieces, every offset.
-     * Used only when a download can no longer be continued, so the next attempt
-     * fetches a fresh link and starts at byte zero instead of resuming into a
-     * broken state.
-     */
-    private fun resetForRestart(id: String): Boolean {
-        val record = DownloadStore.find(this, id) ?: return false
-        DownloadLocations.delete(this, record.fileUri)
-        runCatching { directTempDir(id).deleteRecursively() }
-        runCatching { segmentTempDir(id).deleteRecursively() }
-        DownloadStore.update(this, id) { d ->
-            d.copy(
-                fileUri = null,
-                receivedBytes = 0L,
-                totalBytes = 0L,
-                totalBytesApproximate = false,
-                hlsSegment = 0,
-                hlsSegmentOffset = 0L,
-                hlsInitWritten = false,
-                directPieces = 0,
-                directPieceOffset = 0L,
-                bytesPerSecond = 0L,
-                lastProgressAt = System.currentTimeMillis(),
-                restartedFromZero = true,
-                error = null,
-            )
-        }
-        DownloadStore.flush(this)
-        return true
-    }
-
     private suspend fun runDownload(id: String) {
         val record = DownloadStore.find(this, id) ?: run {
             Log.d(TAG, "runDownload(): record not found for id=$id")
             return
         }
         Log.d(TAG, "runDownload(): starting id=$id, type=${record.streamType}")
+        if (recoverPublish(id)) {
+            updateNotification()
+            return
+        }
         DownloadStore.updateState(this, id, DownloadStore.STATE_DOWNLOADING)
 
         // One folder per title: resolved once (reusing a sibling episode's
@@ -919,7 +885,6 @@ class DownloadService : Service() {
         // several attempts. State changes made meanwhile end the run.
         var attempt = 0
         var refreshes = 0
-        var fullRestarts = 0
         var lastReceivedBytes = record.receivedBytes
         var lastHlsSegment = record.hlsSegment
 
@@ -933,7 +898,7 @@ class DownloadService : Service() {
         // fresh one now, the way the player does; the stored link stays as the fallback.
         val linkAge = System.currentTimeMillis() - record.linkRefreshedAt
         if (!record.data.isNullOrBlank() &&
-            (record.linkRefreshedAt == 0L || linkAge > LINK_MAX_AGE_MS)
+            (record.linkRefreshedAt == 0L || (record.receivedBytes == 0L && linkAge > LINK_MAX_AGE_MS))
         ) {
             markStage(id, "refresh")
             refreshLinkBounded(id)
@@ -991,18 +956,6 @@ class DownloadService : Service() {
             } catch (e: CancellationException) {
                 Log.d(TAG, "runDownload(): cancelled id=$id")
                 throw e
-            } catch (e: SpeedCollapseException) {
-                // The range is not lost: what reached the file stays there, and a fresh
-                // connection resumes from exactly that byte. Bounded so a host that always
-                // throttles still ends up parked for the normal retry path.
-                val restarts = speedRestarts.getOrDefault(id, 0) + 1
-                speedRestarts[id] = restarts
-                if (restarts > MAX_SPEED_RESTARTS) {
-                    logWarning(TAG, "runDownload(): speed collapsed $restarts times for id=$id, parking")
-                    throw e
-                }
-                logWarning(TAG, "runDownload(): speed collapsed for id=$id, reopening the same range ($restarts)")
-                continue
             } catch (e: LinkExpiredException) {
                 // Retrying this URL can never work. Ask the provider for a fresh one and
                 // carry on from the saved segment or byte offset instead of telling him
@@ -1031,20 +984,6 @@ class DownloadService : Service() {
                     updateNotification()
                     return
                 }
-                // The stored link is dead and the provider has not given a usable
-                // one either. Start the whole file again before giving up: a fresh
-                // resolve often lands on a different server.
-                if (fullRestarts < MAX_FULL_RESTARTS && hasInternet()) {
-                    fullRestarts++
-                    Log.w(TAG, "runDownload(): link dead for id=$id, restarting from zero ($fullRestarts)")
-                    resetForRestart(id)
-                    refreshLinkBounded(id)
-                    attempt = 0
-                    refreshes = 0
-                    lastReceivedBytes = 0L
-                    lastHlsSegment = 0
-                    continue
-                }
                 DownloadStore.updateState(
                     this,
                     id,
@@ -1067,6 +1006,18 @@ class DownloadService : Service() {
                     DownloadStore.STATE_FAILED,
                     message,
                     DownloadStore.FAILURE_OTHER,
+                )
+                updateNotification()
+                return
+            } catch (e: PublishException) {
+                // The bytes are whole and private. Retry only has to copy them again.
+                Log.e(TAG, "runDownload(): publish failed for id=$id", e)
+                DownloadStore.updateState(
+                    this,
+                    id,
+                    DownloadStore.STATE_FAILED,
+                    e.message,
+                    DownloadStore.FAILURE_STORAGE,
                 )
                 updateNotification()
                 return
@@ -1177,17 +1128,6 @@ class DownloadService : Service() {
                             }
                             continue
                         }
-                        if (fullRestarts < MAX_FULL_RESTARTS) {
-                            fullRestarts++
-                            Log.w(TAG, "runDownload(): stalled for good on id=$id, restarting from zero ($fullRestarts)")
-                            resetForRestart(id)
-                            refreshLinkBounded(id)
-                            attempt = 0
-                            refreshes = 0
-                            lastReceivedBytes = 0L
-                            lastHlsSegment = 0
-                            continue
-                        }
                         DownloadStore.updateState(
                             this,
                             id,
@@ -1198,27 +1138,7 @@ class DownloadService : Service() {
                         updateNotification()
                         return
                     }
-                    // The attempt counter is a local of this run, so a park restarted it
-                    // and a download that could never succeed parked and retried for ever.
-                    // This one lives with the service and only a byte on disk resets it.
-                    val strikes = synchronized(active) {
-                        val count = (networkStrikes[id] ?: 0) + 1
-                        networkStrikes[id] = count
-                        count
-                    }
-                    if (strikes >= NETWORK_STRIKES_LIMIT) {
-                        Log.e(TAG, "runDownload(): id=$id failed $strikes times in a row, giving up")
-                        DownloadStore.updateState(
-                            this,
-                            id,
-                            DownloadStore.STATE_FAILED,
-                            getString(R.string.download_error_network),
-                            DownloadStore.FAILURE_NETWORK,
-                        )
-                        updateNotification()
-                        return
-                    }
-                    Log.d(TAG, "runDownload(): no usable network for id=$id, parking until it returns (strike $strikes)")
+                    Log.d(TAG, "runDownload(): no usable network for id=$id, parking until it returns")
                     parkForRetry(id, "network")
                     return
                 }
@@ -1235,19 +1155,6 @@ class DownloadService : Service() {
                 }
                 attempt++
                 if (attempt >= 5) {
-                    // Last resort: nothing to resume from any more. Throw the
-                    // partial file away, take a fresh link and start at zero.
-                    if (fullRestarts < MAX_FULL_RESTARTS && hasInternet() && !isNetworkError(t)) {
-                        fullRestarts++
-                        Log.w(TAG, "runDownload(): restarting id=$id from zero (full restart $fullRestarts)", t)
-                        resetForRestart(id)
-                        refreshLinkBounded(id)
-                        attempt = 0
-                        refreshes = 0
-                        lastReceivedBytes = 0L
-                        lastHlsSegment = 0
-                        continue
-                    }
                     Log.e(TAG, "runDownload(): max attempts reached for id=$id", t)
                     DownloadStore.updateState(
                         this,
@@ -1268,6 +1175,8 @@ class DownloadService : Service() {
             }
         }
     }
+
+    private class PublishException(message: String) : IOException(message)
 
     private class NotEnoughSpaceException : IOException("Not enough free space")
 
@@ -1370,7 +1279,6 @@ class DownloadService : Service() {
         synchronized(active) {
             overloadStrikes.remove(id)
             stallStrikes.remove(id)
-            networkStrikes.remove(id)
         }
     }
 
@@ -1445,6 +1353,7 @@ class DownloadService : Service() {
         // reason, and the retry he presses builds a new generation from zero.
         val planChanged = containerChanged && (record.receivedBytes > 0L || record.hlsSegment > 0)
         if (containerChanged) {
+            stageStore().clear(id)
             record.fileUri?.let { DownloadLocations.delete(this, it) }
         }
         val freshSub = synchronized(subs) { subs.toList() }.let { list ->
@@ -1519,71 +1428,21 @@ class DownloadService : Service() {
             throw StagingException("The app could not make a place for the download")
         }
         val stagedFile = stages.partFile(id)
-        val stagePlan = StagePlanner.staged(
-            stagedLength = if (stagedFile.isFile) stagedFile.length() else 0L,
-            recordedBytes = record.receivedBytes,
-        )
         val sink: TransferTarget = StagedTarget(stagedFile)
-        if (stagePlan.truncateTo > 0L) {
-            // A tail past the byte we can prove was never confirmed: cut it off.
-            runCatching { sink.truncate(stagePlan.truncateTo) }
+        // One connection writes this file front to back, so its length is the resume point.
+        var startOffset = sink.length
+        // The server's own total, trusted only once bytes have arrived under it.
+        val known = if (record.receivedBytes > 0L && !record.totalBytesApproximate) record.totalBytes else 0L
+        if (known > 0L && startOffset == known) {
+            // Already whole (publishing failed last time): ask the server for nothing.
+            publishStaged(id, stagedFile, uri, expected = known)
+            return
         }
-        var startOffset = if (resume) stagePlan.startOffset else 0L
-
+        if (known > 0L && startOffset > known) {
+            sink.truncate(0L)
+            startOffset = 0L
+        }
         val client = clientFor(record)
-        val connections = directConcurrency(
-            fileConnections(
-                budget = AppPrefs.downloadSegmentConcurrency(this),
-                runningDownloads = synchronized(active) { active.size },
-            ),
-        )
-        if (connections > 1) {
-            // One small range request decides whether this server can serve the
-            // file in parallel pieces at all.
-            val probe = probeRange(client, record)
-            val resumingPieces = record.directPieceSize > 0L &&
-                record.directPieces > 0 &&
-                record.directTotal == probe.total
-            if (shouldSegmentDirect(probe.supported, probe.total, connections) &&
-                (startOffset == 0L || resumingPieces)
-            ) {
-                val pool = segmentClient(client, connections)
-                val finished = try {
-                    downloadDirectSegmented(
-                        id = id,
-                        job = job,
-                        target = sink,
-                        record = record,
-                        pool = pool,
-                        total = probe.total,
-                        connections = connections,
-                        tempDir = directTempDir(id),
-                    )
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (t: Throwable) {
-                    // A network failure is not the pool's fault and not a reason to
-                    // throw work away: keep the staged pieces and let the queue park
-                    // and come back to them.
-                    if (isNetworkError(t)) throw t
-                    // Anything else: drop the staged pieces and finish on one
-                    // connection instead of failing the download.
-                    logWarning(TAG, "Multi-connection download failed (${t.message}); falling back to one connection")
-                    directTempDir(id).deleteRecursively()
-                    DownloadStore.update(this, id) { d ->
-                        d.copy(directPieces = 0, directPieceOffset = 0L, directPieceSize = 0L, directTotal = 0L)
-                    }
-                    false
-                }
-                if (finished) {
-                    publishStaged(id, stagedFile, uri, expected = 0L)
-                    return
-                }
-                // Whatever reached the file is a valid prefix; carry on from it.
-                startOffset = sink.length
-                DownloadStore.update(this, id) { d -> d.copy(receivedBytes = startOffset) }
-            }
-        }
 
         val headers = safeHeaders(record.headers)
         val request = Request.Builder()
@@ -1655,6 +1514,10 @@ class DownloadService : Service() {
                 record.totalBytes > 0 -> record.totalBytes
                 else -> 0L
             }
+            // Never append the tail of a different file onto this one. The bytes are kept.
+            if (partial && known > 0L && total != known) {
+                throw IOException("The server's file changed size ($known -> $total)")
+            }
 
             // Enough room for the file twice, because the part file and the finished
             // file exist together while the copy runs. A size the host did not state is
@@ -1682,8 +1545,6 @@ class DownloadService : Service() {
                         throw IOException("Storage truncated the file on open")
                     }
                     val buffer = ByteArray(512 * 1024)
-                    val speed = SpeedCollapseDetector()
-                    val transferStartedAt = System.currentTimeMillis()
                     while (true) {
                         checkAlive(job)
                         val read = input.read(buffer)
@@ -1691,14 +1552,6 @@ class DownloadService : Service() {
                         output.write(buffer, 0, read)
                         received += read
                         val now = System.currentTimeMillis()
-                        if (speed.sample(now, received - startOffset)) {
-                            // A socket that keeps dripping a few kilobytes a second is
-                            // worse than no socket: drop it and resume on a new one.
-                            throw SpeedCollapseException(
-                                (received - startOffset) * 1_000.0 /
-                                    (now - transferStartedAt).coerceAtLeast(1L),
-                            )
-                        }
                         if (now - lastPublish > 900) {
                             // The rate is measured from the bytes this loop
                             // already counts, so no extra polling is needed.
@@ -1710,6 +1563,8 @@ class DownloadService : Service() {
                             lastPublish = now
                             lastPublishBytes = received
                             DownloadStore.updateProgress(this, id, received, total, bytesPerSecond = rate)
+                            // Bytes moved: earlier stalls are no longer consecutive.
+                            synchronized(active) { stallStrikes.remove(id) }
                             notifyProgress()
                         }
                     }
@@ -2115,6 +1970,15 @@ class DownloadService : Service() {
                         // reaches the retry loop, which parks it until the link is back.
                         logWarning(TAG, "Segment pool failed (${t.message}); continuing on one connection")
                         tempDir.deleteRecursively()
+                        // An append that died half way left bytes the resume point does not
+                        // know about. Carrying on with one connection would write the same
+                        // segment after them and splice the file, so the run parks instead:
+                        // the next attempt cuts the file back to the last committed byte.
+                        if (sink.length != receivedBytes) {
+                            throw IOException(
+                                "Segment append was torn ($receivedBytes committed, ${sink.length} on disk)",
+                            )
+                        }
                         pooled = false
                     }
                 }
@@ -2170,122 +2034,12 @@ class DownloadService : Service() {
         File(File(filesDir, "direct_parts"), id.hashCode().toString())
 
     /**
-     * One byte with a Range header: 206 plus a Content-Range total means the
-     * server can serve this file in pieces. A 200 means it ignored the range,
-     * and the body is closed unread.
-     */
-    private fun probeRange(client: OkHttpClient, record: DownloadStore.Download): RangeProbe {
-        val request = Request.Builder()
-            .url(record.linkUrl)
-            .headers(safeHeaders(record.headers).toHeaders())
-            .apply {
-                if (record.headers.keys.none { it.equals("user-agent", ignoreCase = true) }) {
-                    header("User-Agent", USER_AGENT)
-                }
-                header("Range", "bytes=0-0")
-            }
-            .build()
-        return try {
-            runDownloadCall(record.id, client, request) { response ->
-                if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
-                if (response.code == 206) {
-                    val parsed = parseContentRange(response.header("Content-Range"))
-                    val validProbe = isExpectedContentRange(parsed, 0L, 0L) && (parsed?.total ?: -1L) > 0L
-                    RangeProbe(supported = validProbe, total = parsed?.total ?: -1L)
-                } else {
-                    val total = response.body?.contentLength() ?: -1L
-                    RangeProbe(supported = false, total = total)
-                }
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (t: Throwable) {
-            // A dropped connection says nothing about the server's range support.
-            // Pretending it did made the downloader fall through to a single
-            // connection with no resume state, and start the file again.
-            if (isNetworkError(t)) throw t
-            RangeProbe(supported = false, total = -1L)
-        }
-    }
-
-    /**
-     * Fetches one byte range into [file]; throws unless the server sends exactly that range.
-     *
-     * A connection whose speed collapses is dropped and the same range is opened again on
-     * a fresh one, up to [MAX_SPEED_RESTARTS] times for this task. Without that a throttled
-     * socket keeps the piece hostage for minutes while the watchdog waits.
-     */
-    private fun fetchRangeToFile(
-        client: OkHttpClient,
-        record: DownloadStore.Download,
-        range: ByteRange,
-        file: File,
-    ) {
-        var restarts = 0
-        while (true) {
-            try {
-                fetchRangeOnce(client, record, range, file)
-                return
-            } catch (e: SpeedCollapseException) {
-                restarts++
-                logWarning(TAG, "Range ${range.start}-${range.end} collapsed at ${e.bytesPerSecond.toLong()} B/s; reopening ($restarts)")
-                if (restarts > MAX_SPEED_RESTARTS) throw e
-            }
-        }
-    }
-
-    private fun fetchRangeOnce(
-        client: OkHttpClient,
-        record: DownloadStore.Download,
-        range: ByteRange,
-        file: File,
-    ) {
-        val detector = SpeedCollapseDetector()
-        val transferStartedAt = System.currentTimeMillis()
-        runDownloadCall(record.id, client, requestForRange(record, range)) { response ->
-            if (isServerOverload(response.code)) throw ServerOverloadException(response.code)
-            if (response.code != 206) throw IOException("Range not honoured: HTTP ${response.code}")
-            rememberValidators(record.id, response, replace = false)
-            val parsed = parseContentRange(response.header("Content-Range"))
-            if (!isExpectedContentRange(parsed, range.start, range.end)) {
-                throw IOException("Server returned a different byte range than requested")
-            }
-            val body = response.body ?: throw IOException("Empty body")
-            val responseLength = body.contentLength()
-            if (responseLength >= 0L && responseLength != range.length) {
-                throw IOException("Content-Length does not match requested range")
-            }
-            var written = 0L
-            body.byteStream().use { input ->
-                file.outputStream().use { output ->
-                    val buffer = ByteArray(256 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                        written += read
-                        if (detector.sample(System.currentTimeMillis(), written)) {
-                            throw SpeedCollapseException(
-                                written * 1_000.0 / (System.currentTimeMillis() - transferStartedAt).coerceAtLeast(1L),
-                            )
-                        }
-                    }
-                }
-            }
-            if (written != range.length) throw IOException("Short range: $written/${range.length} bytes")
-        }
-    }
-
-    /**
      * Validators seen for a file in this process. The multi-connection path learns the
      * ETag from its first piece, and every later piece in the same run has to send it;
      * the record carries the same value across restarts, where [ifRangeFor] falls back
      * to it. A file replaced on the host therefore restarts instead of being spliced.
      */
     private val runValidators = java.util.concurrent.ConcurrentHashMap<String, String>()
-
-    /** Connections re-opened for a collapsed speed, per download, for this process only. */
-    private val speedRestarts = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     private fun ifRangeFor(record: DownloadStore.Download): String? =
         runValidators[record.id] ?: ifRangeValue(record.etag, record.lastModified)
@@ -2304,161 +2058,6 @@ class DownloadService : Service() {
                 else -> d.copy(etag = etag, lastModified = lastModified)
             }
         }
-    }
-
-    private fun requestForRange(record: DownloadStore.Download, range: ByteRange): Request =
-        Request.Builder()
-            .url(record.linkUrl)
-            .headers(safeHeaders(record.headers).toHeaders())
-            .apply {
-                if (record.headers.keys.none { it.equals("user-agent", ignoreCase = true) }) {
-                    header("User-Agent", USER_AGENT)
-                }
-                header("Range", "bytes=${range.start}-${range.end}")
-                ifRangeFor(record)?.let { header("If-Range", it) }
-            }
-            .build()
-
-    /** Fetches one round of pieces into cache files with the shared pool; throws if any fails. */
-    private suspend fun stagePieces(
-        job: Job?,
-        client: OkHttpClient,
-        record: DownloadStore.Download,
-        dir: File,
-        firstPiece: Int,
-        ranges: List<ByteRange>,
-    ): List<File> = coroutineScope {
-        if (!dir.exists() && !dir.mkdirs()) throw IOException("Cannot create the piece cache")
-        val staged = ranges.mapIndexed { offset, range ->
-            async(Dispatchers.IO) {
-                checkAlive(job)
-                val file = File(dir, "piece_${firstPiece + offset}.part")
-                fetchRangeToFile(client, record, range, file)
-                file
-            }
-        }
-        staged.awaitAll()
-    }
-
-    /**
-     * A direct file over several Range connections: pieces are staged in cache
-     * files and appended to the target in order, so the target is still written
-     * sequentially. Returns true when the file is complete; false means the
-     * caller should carry on with one connection.
-     */
-    private suspend fun downloadDirectSegmented(
-        id: String,
-        job: Job?,
-        target: TransferTarget,
-        record: DownloadStore.Download,
-        pool: OkHttpClient,
-        total: Long,
-        connections: Int,
-        tempDir: File,
-    ): Boolean {
-        val pieceSize = directPieceSize(total, connections)
-        if (pieceSize <= 0L) return false
-        val actual = target.length
-        val plan = planDirectResume(
-            recordedPieces = record.directPieces,
-            recordedOffset = record.directPieceOffset,
-            recordedTotal = record.directTotal,
-            recordedPieceSize = record.directPieceSize,
-            actualLength = actual,
-            total = total,
-        ) ?: return false
-
-        val free = DownloadLocations.freeBytes(this)
-        if (DownloadLocations.shouldBlockForSpace(free, (total - plan.truncateTo).coerceAtLeast(0L))) {
-            throw NotEnoughSpaceException()
-        }
-
-        if (actual != plan.truncateTo) target.truncate(plan.truncateTo)
-        var received = plan.truncateTo
-        var pieceIndex = plan.startPiece
-        DownloadStore.update(this, id) { d ->
-            d.copy(
-                receivedBytes = received,
-                totalBytes = total,
-                directPieces = pieceIndex,
-                directPieceOffset = received,
-                directPieceSize = pieceSize,
-                directTotal = total,
-                bytesPerSecond = 0L,
-            )
-        }
-        DownloadStore.flush(this)
-
-        tempDir.deleteRecursively()
-        var rate = 0L
-        val width = WindowWidth(min = 1, max = connections)
-        try {
-            target.open(append = received > 0L).use { output ->
-                if (received > 0L && target.length < received) {
-                    throw IOException("Storage truncated the file on open")
-                }
-                while (true) {
-                    checkAlive(job)
-                    // The window width follows the rate: a host that serves four sockets
-                    // well gets four, one that does not falls back to one, and the piece
-                    // boundaries stay fixed so resume keeps working either way.
-                    val ranges = (0 until width.width).mapNotNull { offset ->
-                        pieceRange(total, pieceSize, pieceIndex + offset)
-                    }
-                    if (ranges.isEmpty()) break
-                    val windowStartedAt = System.currentTimeMillis()
-                    val windowBytesBefore = received
-                    val staged = stagePieces(
-                        job = job,
-                        client = pool,
-                        record = record,
-                        dir = tempDir,
-                        firstPiece = pieceIndex,
-                        ranges = ranges,
-                    )
-                    for (i in staged.indices) {
-                        checkAlive(job)
-                        // The resume point is on disk before the bytes go in, the
-                        // same discipline the sequential paths use.
-                        DownloadStore.updateProgress(
-                            context = this,
-                            id = id,
-                            bytes = received,
-                            total = total,
-                            directPieces = pieceIndex,
-                            directPieceOffset = received,
-                        )
-                        DownloadStore.flush(this)
-                        received += appendSegmentFile(output, staged[i])
-                        staged[i].delete()
-                        pieceIndex++
-                        DownloadStore.updateProgress(
-                            context = this,
-                            id = id,
-                            bytes = received,
-                            total = total,
-                            directPieces = pieceIndex,
-                            directPieceOffset = received,
-                        )
-                    }
-                    rate = smoothedBytesPerSecond(
-                        previous = rate,
-                        deltaBytes = received - windowBytesBefore,
-                        elapsedMs = System.currentTimeMillis() - windowStartedAt,
-                    )
-                    width.observe(rate.toDouble())
-                    DownloadStore.updateProgress(this, id, received, total, bytesPerSecond = rate)
-                    notifyProgress()
-                }
-                output.flush()
-            }
-        } finally {
-            tempDir.deleteRecursively()
-        }
-
-        if (received != total) throw IOException("Incomplete download: $received/$total bytes")
-        DownloadStore.updateProgress(this, id, received, total)
-        return true
     }
 
     /**
@@ -2490,6 +2089,9 @@ class DownloadService : Service() {
         val mime = if (record.isHls) "video/mp2t" else "video/mp4"
         val created = DownloadLocations.createFinalDocument(this, folderUri, record.fileName, mime)
             ?: throw TargetFileException(DownloadLocations.TargetFailure.CREATE_REFUSED)
+        // Written synchronously: if the process dies mid-copy, the next run finds this.
+        val marker = publishMarker(stagedFile)
+        marker.writeText(created)
         when (
             val outcome = StagedMove.publish(
                 source = stagedFile,
@@ -2500,6 +2102,7 @@ class DownloadService : Service() {
         ) {
             is StagedMove.Outcome.Published -> {
                 stageStore().clear(id)
+                marker.delete()
                 DownloadStore.update(this, id) { d ->
                     d.copy(
                         fileUri = created,
@@ -2514,9 +2117,44 @@ class DownloadService : Service() {
             }
             is StagedMove.Outcome.Failed -> {
                 runCatching { DownloadLocations.delete(this, created) }
-                throw IOException(outcome.reason)
+                marker.delete()
+                throw PublishException(outcome.reason)
             }
         }
+    }
+
+    private fun publishMarker(stagedFile: File): File =
+        File(stagedFile.parentFile, stagedFile.name + ".publishing")
+
+    /**
+     * A run died while publishing. With the staged file still here the document in his
+     * folder is partial: delete it. Without it the copy had been verified: adopt it.
+     */
+    private fun recoverPublish(id: String): Boolean {
+        val staged = stageStore().partFile(id)
+        val marker = publishMarker(staged)
+        if (!marker.isFile) return false
+        val uri = marker.readText()
+        val length = if (staged.isFile) 0L else DownloadLocations.fileLength(this, uri)
+        if (length <= 0L) {
+            DownloadLocations.delete(this, uri)
+            marker.delete()
+            return false
+        }
+        DownloadStore.update(this, id) { d ->
+            d.copy(
+                fileUri = uri,
+                receivedBytes = length,
+                totalBytes = length,
+                totalBytesApproximate = false,
+                state = DownloadStore.STATE_DONE,
+                error = null,
+                failureKind = null,
+                stage = "done",
+            )
+        }
+        marker.delete()
+        return true
     }
 
     /** Where parallel segments wait before they are appended in order. */

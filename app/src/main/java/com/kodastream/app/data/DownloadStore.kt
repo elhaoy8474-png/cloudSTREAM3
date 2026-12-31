@@ -434,12 +434,11 @@ object DownloadLocations {
     /** The picked tree, if it still exists and is still writable; clears the pref when it is not. */
     fun validTree(context: Context): DocumentFile? {
         val uri = AppPrefs.downloadTreeUri(context) ?: return null
-        val tree = DocumentFile.fromTreeUri(context, Uri.parse(uri))
-        if (tree == null || !tree.canWrite()) {
-            AppPrefs.setDownloadTreeUri(context, null)
-            return null
+        val parsed = Uri.parse(uri)
+        val granted = context.contentResolver.persistedUriPermissions.any {
+            it.uri == parsed && it.isWritePermission
         }
-        return tree
+        return if (granted) DocumentFile.fromTreeUri(context, parsed) else null
     }
 
     /** Takes write access to a user-picked folder and stores it; false when it is not writable. */
@@ -570,6 +569,10 @@ object DownloadLocations {
         // thing that broke creation (a ".part" name against a video mime is refused by
         // the MediaStore-backed provider) and a half file he can see. The bytes are
         // assembled in private storage and the real file appears once, finished.
+        // A chosen folder that cannot be used is an error, not a reason to save elsewhere.
+        if (AppPrefs.downloadTreeUri(context) != null && validTree(context) == null) {
+            return TargetFile(failure = TargetFailure.NO_FOLDER)
+        }
         val folderUri = folderFor(context, download)
             ?: return TargetFile(failure = TargetFailure.NO_FOLDER)
         val free = freeBytes(context)
@@ -760,7 +763,7 @@ object DownloadLocations {
 
         val base = titleFolderName(download)
         val tree = validTree(context)
-
+        if (tree == null && AppPrefs.downloadTreeUri(context) != null) return null
         var candidate = base
         var step = 0
         while (step < 12) {
