@@ -454,8 +454,8 @@ object DownloadLocations {
         // folder where he just pointed us. Finished files keep their own URI.
         runCatching {
             val treeId = DocumentsContract.getTreeDocumentId(uri)
-            current(context)
-                .filter { it.state != STATE_DONE && it.folderUri != null }
+            DownloadStore.current(context)
+                .filter { it.state != DownloadStore.STATE_DONE && it.folderUri != null }
                 .filter { record ->
                     val folder = record.folderUri!!
                     val docId = runCatching {
@@ -464,7 +464,7 @@ object DownloadLocations {
                     !folder.startsWith("content://") || docId == null || !treeHolds(treeId, docId)
                 }
                 .forEach { record ->
-                    update(context, record.id) { it.copy(folderUri = null) }
+                    DownloadStore.update(context, record.id) { it.copy(folderUri = null) }
                 }
         }
         return true
