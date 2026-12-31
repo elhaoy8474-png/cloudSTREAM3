@@ -46,8 +46,19 @@ internal class SafTarget(
 internal class StagedTarget(val file: File) : TransferTarget {
     override val length: Long get() = if (file.isFile) file.length() else 0L
 
-    override fun open(append: Boolean): OutputStream =
-        FileOutputStream(file, append).also { if (!append) file.parentFile?.mkdirs() }
+    override fun open(append: Boolean): OutputStream {
+        // The folder has to exist before the stream is opened, not after: FileOutputStream
+        // creates the file and fails with ENOENT when its folder is missing, and this is
+        // the first thing a download does with a staged file. A previous build can also
+        // leave a plain file where the folder belongs, so that is cleared out of the way.
+        file.parentFile?.let { parent ->
+            if (!parent.isDirectory) {
+                if (parent.isFile) parent.delete()
+                parent.mkdirs()
+            }
+        }
+        return FileOutputStream(file, append)
+    }
 
     override fun truncate(to: Long) {
         if (!file.isFile) return

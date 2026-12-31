@@ -5,6 +5,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.File
 
 class TransferTargetTest {
     @get:Rule
@@ -46,5 +47,35 @@ class TransferTargetTest {
         target.open(append = false).use { it.write(ByteArray(10)) }
         target.delete()
         assertTrue(target.length == 0L)
+    }
+
+    @Test
+    fun aStagedTargetMakesItsFolderBeforeItOpensTheFile() {
+        // The folder does not exist yet: the first open is what a download does, and it
+        // used to fail with ENOENT because the stream was opened before mkdirs ran.
+        val nested = File(folder.root, "staging/sub/deeper")
+        val target = StagedTarget(File(nested, "x.part"))
+        target.open(append = false).use { it.write(ByteArray(64)) }
+        assertEquals(64, target.length)
+        assertTrue(nested.isDirectory)
+    }
+
+    @Test
+    fun aStagedTargetMakesItsFolderForAnAppendToo() {
+        val nested = File(folder.root, "staging2")
+        val target = StagedTarget(File(nested, "y.part"))
+        target.open(append = true).use { it.write(ByteArray(32)) }
+        assertEquals(32, target.length)
+    }
+
+    @Test
+    fun aFileWhereTheStagingFolderBelongsIsClearedOutOfTheWay() {
+        // An earlier build could leave a plain file at the staging path. Every download
+        // would then fail forever, so the open clears it and makes the folder.
+        val inTheWay = folder.newFile("staging3")
+        val target = StagedTarget(File(inTheWay, "z.part"))
+        target.open(append = false).use { it.write(ByteArray(8)) }
+        assertEquals(8, target.length)
+        assertTrue(inTheWay.isDirectory)
     }
 }

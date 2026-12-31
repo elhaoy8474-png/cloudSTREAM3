@@ -38,6 +38,19 @@ internal data class StageState(
  */
 internal class StageStore(private val dir: File) {
 
+    /**
+     * Makes sure the staging folder exists and is a folder.
+     *
+     * Everything a download writes lives in here, so this is checked before a transfer
+     * starts rather than discovered as a failed open. A plain file left in the folder's
+     * place by an earlier build is removed instead of failing every download forever.
+     */
+    fun ensureDir(): Boolean {
+        if (dir.isDirectory) return true
+        if (dir.isFile) dir.delete()
+        return dir.mkdirs() || dir.isDirectory
+    }
+
     fun partFile(id: String): File = File(dir, "${fileKey(id)}.part")
 
     fun stateFile(id: String): File = File(dir, "${fileKey(id)}.json")
@@ -68,7 +81,7 @@ internal class StageStore(private val dir: File) {
 
     /** Writes the state atomically. Returns false when it could not be persisted. */
     fun write(id: String, state: StageState): Boolean {
-        if (!dir.exists() && !dir.mkdirs()) return false
+        if (!ensureDir()) return false
         val target = stateFile(id)
         val temp = File(dir, "${target.name}.tmp")
         // A flat key=value file: no parser dependency, nothing to get wrong in a unit test,

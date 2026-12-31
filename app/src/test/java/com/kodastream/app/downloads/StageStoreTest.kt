@@ -64,4 +64,17 @@ class StageStoreTest {
         val store = store()
         assertTrue(store.partFile("a|b|1|1") != store.partFile("a|b|1|2"))
     }
+
+    @Test
+    fun ensureDirMakesTheFolderAndReplacesAFileInItsPlace() {
+        val path = File(folder.root, "stage3")
+        val store = StageStore(path)
+        assertTrue(store.ensureDir())
+        assertTrue(path.isDirectory)
+        // A file where the folder belongs is cleared, not left to fail every download.
+        path.delete()
+        path.writeText("not a folder")
+        assertTrue(store.ensureDir())
+        assertTrue(path.isDirectory)
+    }
 }

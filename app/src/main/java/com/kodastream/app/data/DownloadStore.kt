@@ -8,6 +8,7 @@ import android.os.Environment
 import android.os.StatFs
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
+import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import com.kodastream.app.R
 import com.lagradost.cloudstream3.utils.DataStore.getKey
@@ -446,7 +447,38 @@ object DownloadLocations {
         }
         if (DocumentFile.fromTreeUri(context, uri)?.canWrite() != true) return false
         AppPrefs.setDownloadTreeUri(context, uri.toString())
+        // Records made before this pick still name the folder they were created in. Left
+        // alone, every unfinished download would look for a document in a tree we no
+        // longer hold and fail with "cannot reach the download folder". Forget the folder
+        // on the ones that do not live under the new tree, so the next run makes a title
+        // folder where he just pointed us. Finished files keep their own URI.
+        runCatching {
+            val treeId = DocumentsContract.getTreeDocumentId(uri)
+            current(context)
+                .filter { it.state != STATE_DONE && it.folderUri != null }
+                .filter { record ->
+                    val folder = record.folderUri!!
+                    val docId = runCatching {
+                        DocumentsContract.getDocumentId(Uri.parse(folder))
+                    }.getOrNull()
+                    !folder.startsWith("content://") || docId == null || !treeHolds(treeId, docId)
+                }
+                .forEach { record ->
+                    update(context, record.id) { it.copy(folderUri = null) }
+                }
+        }
         return true
+    }
+
+    /**
+     * Whether a folder document belongs to a tree, by document id.
+     *
+     * SAF document ids are the tree id for the root and either "id/child" or "id:child"
+     * for anything below it, depending on the provider. Pure, so it is unit tested.
+     */
+    internal fun treeHolds(treeDocId: String, docId: String): Boolean {
+        if (docId == treeDocId) return true
+        return docId.startsWith("$treeDocId/") || docId.startsWith("$treeDocId:")
     }
 
     /** Refuse to start a file when the volume is this close to full. */
@@ -551,7 +583,9 @@ object DownloadLocations {
                 shortTargetName(download, extension).substringBeforeLast('.').take(120) + ".part",
             )
             for (name in names) {
-                val created = runCatching { folder.createFile(mime, name) }.getOrNull()
+                val created = runCatching { folder.createFile(mime, name) }
+                    .onFailure { Log.w("DownloadStore", "createFile($name) refused in $folderUri", it) }
+                    .getOrNull()
                 if (created != null) {
                     return TargetFile(
                         uri = created.uri.toString(),

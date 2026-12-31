@@ -1495,9 +1495,11 @@ class DownloadService : Service() {
         // file twice for the moment of the copy, the transfer writes to his folder exactly
         // as before and says why.
         val stages = stageStore()
+        val stagingReady = stages.ensureDir()
+        if (!stagingReady) logWarning(TAG, "Staging folder unusable for id=$id; writing to his folder")
         val stagedFile = stages.partFile(id)
         val stagePlan = StagePlanner.plan(
-            free = DownloadLocations.freeBytes(this),
+            free = if (stagingReady) DownloadLocations.freeBytes(this) else 0L,
             remaining = if (record.totalBytes > 0) {
                 (record.totalBytes - record.receivedBytes).coerceAtLeast(0L)
             } else {
@@ -1738,9 +1740,11 @@ class DownloadService : Service() {
         // folder as before. A playlist does not state its size, so the budget can only ask
         // for the cushion; running out mid-stream is handled the same way either way.
         val stages = stageStore()
+        val stagingReady = stages.ensureDir()
+        if (!stagingReady) logWarning(TAG, "Staging folder unusable for id=$id; writing to his folder")
         val stagedFile = stages.partFile(id)
         val stagePlan = StagePlanner.plan(
-            free = DownloadLocations.freeBytes(this),
+            free = if (stagingReady) DownloadLocations.freeBytes(this) else 0L,
             remaining = 0L,
             stagedLength = if (stagedFile.isFile) stagedFile.length() else 0L,
             recordedBytes = record.hlsSegmentOffset,
