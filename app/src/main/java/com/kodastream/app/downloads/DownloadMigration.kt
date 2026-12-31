@@ -87,11 +87,14 @@ object DownloadMigration {
         // Copy + delete, the universal fallback.
         val sourceDoc = DocumentFile.fromSingleUri(context, Uri.parse(sourceUri)) ?: return null
         if (!sourceDoc.exists()) return null
-        val target = DownloadLocations.ensureTarget(
+        // ensureTarget resolves the folder now; the file itself is created here, under
+        // the name it keeps, the same way a finished download is published.
+        val target = DownloadLocations.createFinalDocument(
             context,
-            recordWith(sourceUri, folderUri, fileName),
-            fresh = true,
-        ).uri ?: return null
+            folderUri,
+            fileName,
+            "video/mp4",
+        ) ?: return null
         context.contentResolver.openInputStream(sourceDoc.uri)?.use { input ->
             DownloadLocations.openOutput(context, target, append = false).use { output ->
                 input.copyTo(output)

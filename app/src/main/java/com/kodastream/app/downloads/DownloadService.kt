@@ -514,7 +514,9 @@ class DownloadService : Service() {
         when (intent?.action) {
             ACTION_PAUSE -> {
                 if (id != null) {
-                    DownloadStore.updateState(this, id, DownloadStore.STATE_PAUSED)
+                    DownloadStore.update(this, id) { d ->
+                        d.copy(state = DownloadStore.STATE_PAUSED, pausedByUser = true)
+                    }
                     // Close the socket, then the coroutine, and leave the job in `active`
                     // until it has really stopped. Removing it here is what let a quick
                     // pause-then-resume start a second writer on the same file while the
@@ -527,7 +529,9 @@ class DownloadService : Service() {
 
             ACTION_RESUME -> {
                 id?.let {
-                    DownloadStore.updateState(this, it, DownloadStore.STATE_QUEUED)
+                    DownloadStore.update(this, it) { d ->
+                        d.copy(state = DownloadStore.STATE_QUEUED, pausedByUser = false)
+                    }
                     // He asked for it now, so it gets a fresh ten-minute window.
                     touchProgress(it)
                 }
@@ -571,7 +575,18 @@ class DownloadService : Service() {
                 requestPump()
             }
 
-            ACTION_PAUSE_ALL -> stopEverything("pause all", keepQueued = false)
+            ACTION_PAUSE_ALL -> {
+                // His pause, so the queue must not undo it by itself.
+                DownloadStore.current(this)
+                    .filter {
+                        it.state == DownloadStore.STATE_DOWNLOADING ||
+                            it.state == DownloadStore.STATE_QUEUED
+                    }
+                    .forEach { record ->
+                        DownloadStore.update(this, record.id) { d -> d.copy(pausedByUser = true) }
+                    }
+                stopEverything("pause all", keepQueued = false)
+            }
 
             ACTION_CANCEL_ALL -> {
                 // This used to delete every unfinished download. Nothing offers it any
@@ -697,6 +712,9 @@ class DownloadService : Service() {
                 .filter {
                     it.id !in active && (
                         it.state == DownloadStore.STATE_DOWNLOADING ||
+                            // A pause the app made itself (a stale intent, a stop that was
+                            // not his) is unfinished work. His own pause is never undone.
+                            (it.state == DownloadStore.STATE_PAUSED && !it.pausedByUser) ||
                             (it.state == DownloadStore.STATE_FAILED &&
                                 (it.failureKind == DownloadStore.FAILURE_NETWORK ||
                                     it.failureKind == DownloadStore.FAILURE_TIMEOUT))
@@ -741,7 +759,8 @@ class DownloadService : Service() {
                 // starts: the episode in front of him gets the whole link instead of
                 // splitting it with a queue he is not looking at.
                 val watchedId = PlayheadPosition.active()
-                val startable = if (watchedId != null) {
+                val pinned = watchedId != null && queuedItems.any { it.id == watchedId }
+                val startable = if (pinned) {
                     queuedItems.filter { it.id == watchedId }
                 } else {
                     queuedItems
@@ -1260,6 +1279,7 @@ class DownloadService : Service() {
         t is ServerOverloadException -> DownloadStore.FAILURE_SERVER
         t is NotEnoughSpaceException -> DownloadStore.FAILURE_SPACE
         t is TargetFileException -> DownloadStore.FAILURE_STORAGE
+        t is StagingException -> DownloadStore.FAILURE_STORAGE
         t is StorageTimeoutException -> DownloadStore.FAILURE_STORAGE
         isCancelledError(t) -> DownloadStore.FAILURE_CANCELLED
         isStorageError(t) -> DownloadStore.FAILURE_STORAGE
@@ -1290,6 +1310,9 @@ class DownloadService : Service() {
      * The target file could not be created at all. [failure] says which step refused,
      * so the row can name the reason instead of one generic sentence.
      */
+    /** The app could not prepare its own private staging: a storage failure, not a network one. */
+    internal class StagingException(message: String) : IOException(message)
+
     internal class TargetFileException(val failure: DownloadLocations.TargetFailure?) :
         IOException("Cannot create the target file: $failure")
 
@@ -1482,35 +1505,25 @@ class DownloadService : Service() {
         val record = DownloadStore.find(this, id) ?: return
         val resume = record.receivedBytes > 0
         markStage(id, "storage")
-        val target = bounded("ensureTarget") {
+        val folder = bounded("ensureTarget") {
             DownloadLocations.ensureTarget(this, record, fresh = !resume)
         } ?: throw StorageTimeoutException("ensureTarget")
-        var uri = target.uri ?: throw TargetFileException(target.failure)
-        if (target.partName.isNotBlank()) {
-            DownloadStore.update(this, id) { d -> d.copy(partName = target.partName) }
-        }
+        var uri = folder.uri ?: throw TargetFileException(folder.failure)
         markStage(id, "transfer")
-        // Where the bytes go, and from which byte. Staging in app-private storage is what
-        // makes exact resume and a verified file possible; when the phone cannot hold the
-        // file twice for the moment of the copy, the transfer writes to his folder exactly
-        // as before and says why.
+        // The bytes are assembled in private storage, always. Nothing half-written ever
+        // appears in his folder: the real file is created once, finished, under its final
+        // name. If the app cannot make room for that, the download fails as storage
+        // instead of falling back to a partial file in his tree.
         val stages = stageStore()
-        val stagingReady = stages.ensureDir()
-        if (!stagingReady) logWarning(TAG, "Staging folder unusable for id=$id; writing to his folder")
+        if (!stages.ensureDir()) {
+            throw StagingException("The app could not make a place for the download")
+        }
         val stagedFile = stages.partFile(id)
-        val stagePlan = StagePlanner.plan(
-            free = if (stagingReady) DownloadLocations.freeBytes(this) else 0L,
-            remaining = if (record.totalBytes > 0) {
-                (record.totalBytes - record.receivedBytes).coerceAtLeast(0L)
-            } else {
-                0L
-            },
+        val stagePlan = StagePlanner.staged(
             stagedLength = if (stagedFile.isFile) stagedFile.length() else 0L,
             recordedBytes = record.receivedBytes,
-            directLength = DownloadLocations.fileLength(this, uri),
         )
-        stagePlan.refusal?.let { logWarning(TAG, "Staging refused for id=$id: $it") }
-        var sink: TransferTarget = StagePlanner.target(stagePlan, stagedFile) { SafTarget(this, uri) }
+        val sink: TransferTarget = StagedTarget(stagedFile)
         if (stagePlan.truncateTo > 0L) {
             // A tail past the byte we can prove was never confirmed: cut it off.
             runCatching { sink.truncate(stagePlan.truncateTo) }
@@ -1563,7 +1576,7 @@ class DownloadService : Service() {
                     false
                 }
                 if (finished) {
-                    publishIfStaged(id, stagePlan, stagedFile, stages, uri, expected = 0L)
+                    publishStaged(id, stagedFile, uri, expected = 0L)
                     return
                 }
                 // Whatever reached the file is a valid prefix; carry on from it.
@@ -1617,18 +1630,13 @@ class DownloadService : Service() {
                     "DownloadService",
                     "Server answered 200 to a Range request (validator=$sentValidator), starting at 0",
                 )
-                DownloadLocations.delete(this, uri)
-                val again = DownloadLocations.ensureTarget(this, record, fresh = true)
-                uri = again.uri ?: throw TargetFileException(again.failure)
-                // The host ignored the range, so the file starts again. A staged part is
-                // cut to nothing; a folder target has a new document behind it.
-                if (stagePlan.staged) {
-                    runCatching { sink.truncate(0L) }
-                } else {
-                    sink = SafTarget(this, uri)
-                }
-                if (again.partName.isNotBlank()) {
-                    DownloadStore.update(this, id) { d -> d.copy(partName = again.partName) }
+                // The host ignored the range, so the file starts again. There is no
+                // document in his folder to remove - it is only created when the file is
+                // whole - so the staged part is cut to nothing.
+                runCatching { sink.truncate(0L) }
+                stages.clear(id)
+                DownloadStore.update(this, id) { d ->
+                    d.copy(directPieces = 0, directPieceOffset = 0L)
                 }
                 startOffset = 0L
                 DownloadStore.update(this, id) { d -> d.copy(restartedFromZero = sentValidator) }
@@ -1648,17 +1656,17 @@ class DownloadService : Service() {
                 else -> 0L
             }
 
-            // Enough room? When the size is unknown, demand a 100MB cushion. A staged
-            // transfer has already passed the stricter check, which asks for the file
-            // twice, so it is not asked again here.
-            if (!stagePlan.staged) {
+            // Enough room for the file twice, because the part file and the finished
+            // file exist together while the copy runs. A size the host did not state is
+            // judged by the cushion alone.
+            run {
                 val free = DownloadLocations.freeBytes(this)
-                val remaining = if (total > 0) total - startOffset else 100L * 1024 * 1024
-                if (DownloadLocations.shouldBlockForSpace(free, remaining)) throw NotEnoughSpaceException()
+                val remaining = if (total > 0) total - startOffset else 0L
+                if (!StageBudget.canStage(free, remaining)) throw NotEnoughSpaceException()
             }
 
             DownloadStore.update(this, id) { d ->
-                d.copy(fileUri = uri, receivedBytes = startOffset, totalBytes = total)
+                d.copy(receivedBytes = startOffset, totalBytes = total)
             }
 
             val input = response.body?.byteStream() ?: throw IOException("Empty body")
@@ -1717,7 +1725,7 @@ class DownloadService : Service() {
             if (contentLength >= 0 && received < startOffset + contentLength) {
                 throw IOException("Incomplete download: $received/${startOffset + contentLength} bytes")
             }
-            publishIfStaged(id, stagePlan, stagedFile, stages, uri, expected = received)
+            publishStaged(id, stagedFile, uri, expected = received)
             DownloadStore.updateProgress(this, id, received, total)
         }
     }
@@ -1727,32 +1735,22 @@ class DownloadService : Service() {
         val record = DownloadStore.find(this, id) ?: return
         val resume = record.hlsSegment > 0 || record.hlsInitWritten
         markStage(id, "storage")
-        val target = bounded("ensureTarget") {
+        val folder = bounded("ensureTarget") {
             DownloadLocations.ensureTarget(this, record, fresh = !resume)
         } ?: throw StorageTimeoutException("ensureTarget")
-        val uri = target.uri ?: throw TargetFileException(target.failure)
-        if (target.partName.isNotBlank()) {
-            DownloadStore.update(this, id) { d -> d.copy(partName = target.partName) }
-        }
+        val uri = folder.uri ?: throw TargetFileException(folder.failure)
 
-        // The same rule the direct paths use: assemble the file in private storage when
-        // the phone can hold it twice for the length of the copy, otherwise write to his
-        // folder as before. A playlist does not state its size, so the budget can only ask
-        // for the cushion; running out mid-stream is handled the same way either way.
+        // Same as the direct paths: the stream is assembled in private storage and the
+        // real file appears in his folder once, finished, under its final name.
         val stages = stageStore()
-        val stagingReady = stages.ensureDir()
-        if (!stagingReady) logWarning(TAG, "Staging folder unusable for id=$id; writing to his folder")
+        if (!stages.ensureDir()) {
+            throw StagingException("The app could not make a place for the download")
+        }
         val stagedFile = stages.partFile(id)
-        val stagePlan = StagePlanner.plan(
-            free = if (stagingReady) DownloadLocations.freeBytes(this) else 0L,
-            remaining = 0L,
-            stagedLength = if (stagedFile.isFile) stagedFile.length() else 0L,
-            recordedBytes = record.hlsSegmentOffset,
-            directLength = DownloadLocations.fileLength(this, uri),
-        )
-        stagePlan.refusal?.let { logWarning(TAG, "Staging refused for id=$id: $it") }
-        val sink: TransferTarget = StagePlanner.target(stagePlan, stagedFile) { SafTarget(this, uri) }
-        if (stagePlan.truncateTo > 0L) runCatching { sink.truncate(stagePlan.truncateTo) }
+        val sink: TransferTarget = StagedTarget(stagedFile)
+        if (resume && sink.length > record.hlsSegmentOffset && record.hlsSegmentOffset >= 0L) {
+            runCatching { sink.truncate(record.hlsSegmentOffset) }
+        }
 
         markStage(id, "playlist")
         val playlistUrl = record.linkUrl
@@ -1818,7 +1816,7 @@ class DownloadService : Service() {
         )
         val samePlaylist = record.hlsPlaylistKey.isBlank() || record.hlsPlaylistKey == playlistKey
         DownloadStore.update(this, id) { d ->
-            d.copy(fileUri = uri, hlsTotal = segments.size, hlsPlaylistKey = playlistKey)
+            d.copy(hlsTotal = segments.size, hlsPlaylistKey = playlistKey)
         }
 
         // The playlist states how long the stream runs and how fast it is
@@ -2164,7 +2162,7 @@ class DownloadService : Service() {
         }
         // Whole: copy it into his folder, check what the folder holds, then drop the
         // private copy. A short copy keeps the staged file so nothing is lost.
-        publishIfStaged(id, stagePlan, stagedFile, stages, uri, expected = receivedBytes)
+        publishStaged(id, stagedFile, uri, expected = receivedBytes)
     }
 
     /** Where the pieces of a multi-connection direct download wait for their turn. */
@@ -2463,38 +2461,49 @@ class DownloadService : Service() {
         return true
     }
 
-    /** Private staging: the file is assembled here before it reaches his folder. */
-    private fun stageStore(): StageStore = StageStore(File(filesDir, "staging"))
+    /**
+     * Private staging: the file is assembled here before it reaches his folder. The part
+     * files sit directly in the app's own files directory, so there is no subdirectory
+     * that can go missing between runs.
+     */
+    private fun stageStore(): StageStore = StageStore(filesDir)
 
     /**
-     * Moves a staged file into his folder: copy, check what the folder really holds, and
-     * only then drop the private copy. A short or failed copy keeps the staged file, so the
-     * download is still there to retry instead of being lost. [expected] 0 means the file's
-     * own length is the truth.
+     * Moves a staged file into his folder as the finished file.
+     *
+     * The document is created here, once, with the name the episode keeps and the mime it
+     * really is - never a ".part" document in his tree. The bytes are copied, what the
+     * folder actually holds is checked against the staged file, and only then is the
+     * private copy dropped. A copy that falls short removes the document again, so a half
+     * file is never left in his folder, and keeps the staged file so the download can be
+     * retried.
      */
-    private fun publishIfStaged(
+    private fun publishStaged(
         id: String,
-        plan: StagePlanner.Plan,
         stagedFile: File,
-        stages: StageStore,
-        uri: String,
+        folderUri: String,
         expected: Long,
     ) {
-        if (!plan.staged) return
+        val record = DownloadStore.find(this, id) ?: return
         markStage(id, "publish")
         val want = if (expected > 0L) expected else stagedFile.length()
+        val mime = if (record.isHls) "video/mp2t" else "video/mp4"
+        val created = DownloadLocations.createFinalDocument(this, folderUri, record.fileName, mime)
+            ?: throw TargetFileException(DownloadLocations.TargetFailure.CREATE_REFUSED)
         when (
             val outcome = StagedMove.publish(
                 source = stagedFile,
                 expected = want,
-                open = { DownloadLocations.openOutput(this, uri, append = false) },
-                lengthOfTarget = { DownloadLocations.fileLength(this, uri) },
+                open = { DownloadLocations.openOutput(this, created, append = false) },
+                lengthOfTarget = { DownloadLocations.fileLength(this, created) },
             )
         ) {
             is StagedMove.Outcome.Published -> {
-                stages.clear(id)
+                stageStore().clear(id)
                 DownloadStore.update(this, id) { d ->
                     d.copy(
+                        fileUri = created,
+                        partName = "",
                         receivedBytes = outcome.bytes,
                         directPieces = 0,
                         directPieceOffset = 0L,
@@ -2503,7 +2512,10 @@ class DownloadService : Service() {
                     )
                 }
             }
-            is StagedMove.Outcome.Failed -> throw IOException(outcome.reason)
+            is StagedMove.Outcome.Failed -> {
+                runCatching { DownloadLocations.delete(this, created) }
+                throw IOException(outcome.reason)
+            }
         }
     }
 

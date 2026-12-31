@@ -51,7 +51,7 @@ internal class StageStore(private val dir: File) {
         return dir.mkdirs() || dir.isDirectory
     }
 
-    fun partFile(id: String): File = File(dir, "${fileKey(id)}.part")
+    fun partFile(id: String): File = File(dir, "dlpart-${fileKey(id)}.part")
 
     fun stateFile(id: String): File = File(dir, "${fileKey(id)}.json")
 
@@ -104,9 +104,11 @@ internal class StageStore(private val dir: File) {
                 out.fd.sync()
             }
             if (!temp.renameTo(target)) {
-                // A provider that refuses the rename still must not lose the state.
-                target.writeText(body)
+                // A rename that does not land means the state was not written. Reporting
+                // success here would let the checkpoint move past bytes that were never
+                // recorded, so the caller is told it failed instead.
                 temp.delete()
+                return@runCatching false
             }
             true
         }.getOrDefault(false)

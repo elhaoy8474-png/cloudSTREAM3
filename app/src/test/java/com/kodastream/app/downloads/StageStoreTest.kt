@@ -77,4 +77,12 @@ class StageStoreTest {
         assertTrue(store.ensureDir())
         assertTrue(path.isDirectory)
     }
+
+    @Test
+    fun partFilesAreNamedSoTheyCannotBeMistakenForVideo() {
+        val store = StageStore(folder.newFolder("stage4"))
+        val name = store.partFile("episode-1").name
+        assertTrue(name.startsWith("dlpart-"))
+        assertTrue(name.endsWith(".part"))
+    }
 }

@@ -65,6 +65,22 @@ internal object StagePlanner {
         )
     }
 
+    /**
+     * The resume point for a transfer that always assembles in private storage, which is
+     * what every path does now: there is no partial file in his folder to fall back to.
+     * The part file is the only truth, so a saved number larger than the file is ignored
+     * and a file longer than the saved number is cut back to it.
+     */
+    fun staged(stagedLength: Long, recordedBytes: Long): Plan {
+        val start = if (stagedLength <= 0L) 0L else recordedBytes.coerceIn(0L, stagedLength)
+        return Plan(
+            staged = true,
+            startOffset = start,
+            truncateTo = if (stagedLength > start) start else 0L,
+            refusal = null,
+        )
+    }
+
     /** The target a plan names, created but not opened. */
     fun target(plan: Plan, stagedFile: File, saf: () -> TransferTarget): TransferTarget =
         if (plan.staged) StagedTarget(stagedFile) else saf()

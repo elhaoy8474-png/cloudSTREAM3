@@ -87,6 +87,12 @@ object DownloadStore {
         val subtitleUri: String? = null,
         val state: String = STATE_QUEUED,
         /**
+         * True when he paused this on purpose. A pause the app made itself (a stale
+         * notification, a stop that was not his) leaves it false, so the queue can pick
+         * the file up again without waiting for a tap that will never come.
+         */
+        val pausedByUser: Boolean = false,
+        /**
          * The phase the download is in right now: refresh, playlist, segments, transfer.
          * Written so that a download that goes quiet names the wait it died in, in the
          * log and in the message the watchdog leaves behind.
@@ -445,7 +451,15 @@ object DownloadLocations {
             )
         } catch (_: SecurityException) {
         }
-        if (DocumentFile.fromTreeUri(context, uri)?.canWrite() != true) return false
+        // canWrite() reports the document's own flag, not what we were actually granted,
+        // so a tree whose write permission was dropped still reads as writable. Ask the
+        // grant table instead: it is the thing createDocument will be judged by.
+        val granted = runCatching {
+            context.contentResolver.persistedUriPermissions.any {
+                it.uri == uri && it.isWritePermission
+            }
+        }.getOrDefault(false)
+        if (!granted) return false
         AppPrefs.setDownloadTreeUri(context, uri.toString())
         // Records made before this pick still name the folder they were created in. Left
         // alone, every unfinished download would look for a document in a tree we no
@@ -508,8 +522,19 @@ object DownloadLocations {
      */
     private fun folderDoc(context: Context, folderUriString: String): DocumentFile? {
         val tree = validTree(context) ?: return null
-        val target = Uri.parse(folderUriString)
-        return tree.listFiles().firstOrNull { it.uri == target }
+        val treeId = runCatching { DocumentsContract.getTreeDocumentId(tree.uri) }.getOrNull()
+            ?: return null
+        val docId = runCatching {
+            DocumentsContract.getDocumentId(Uri.parse(folderUriString))
+        }.getOrNull() ?: return null
+        if (!treeHolds(treeId, docId)) return null
+        // Built from the tree and the document id: no listing, so a folder that is not a
+        // direct child of the root still resolves, and a URI normalisation difference
+        // cannot turn a real folder into "no folder".
+        val docUri = runCatching {
+            DocumentsContract.buildDocumentUriUsingTree(tree.uri, docId)
+        }.getOrNull() ?: return null
+        return DocumentFile.fromSingleUri(context, docUri)
     }
 
     /** Creates [fileName] inside the stored folder and returns its URI. Null on failure. */
@@ -518,16 +543,7 @@ object DownloadLocations {
         folderUriString: String,
         fileName: String,
         mime: String,
-    ): String? {
-        if (folderUriString.startsWith("content://")) {
-            val folder = folderDoc(context, folderUriString) ?: return null
-            val doc = folder.createFile(mime, fileName.substringBeforeLast('.')) ?: return null
-            return doc.uri.toString()
-        }
-        val dir = File(Uri.parse(folderUriString).path!!)
-        if (!dir.exists() && !dir.mkdirs()) return null
-        return Uri.fromFile(File(dir, fileName)).toString()
-    }
+    ): String? = createFinalDocument(context, folderUriString, fileName, mime)
 
     /** Why a target file could not be made, so the screen can say which one it was. */
     enum class TargetFailure { NO_FOLDER, NO_SPACE, CREATE_REFUSED }
@@ -550,61 +566,81 @@ object DownloadLocations {
      * the target file" on episodes that had a stale partial file behind them.
      */
     fun ensureTarget(context: Context, download: DownloadStore.Download, fresh: Boolean): TargetFile {
-        // Resuming: the record already points at a file that still exists.
-        if (!fresh) {
-            download.fileUri?.let { uri ->
-                if (exists(context, uri)) return TargetFile(uri)
-            }
-        }
-
-        val folderUri = download.folderUri ?: resolveFolder(context, download)
+        // No document is created here any more. A half file in his folder is both the
+        // thing that broke creation (a ".part" name against a video mime is refused by
+        // the MediaStore-backed provider) and a half file he can see. The bytes are
+        // assembled in private storage and the real file appears once, finished.
+        val folderUri = folderFor(context, download)
             ?: return TargetFile(failure = TargetFailure.NO_FOLDER)
-
         val free = freeBytes(context)
         if (free in 0 until MIN_FREE_BYTES) return TargetFile(failure = TargetFailure.NO_SPACE)
+        return TargetFile(uri = folderUri)
+    }
 
-        val mime = if (download.isHls) "video/mp2t" else "video/mp4"
-        val baseName = download.fileName.substringBeforeLast('.').take(120)
-        val extension = download.fileName.substringAfterLast('.', "")
-
-        if (folderUri.startsWith("content://")) {
-            val folder = folderDoc(context, folderUri) ?: return TargetFile(failure = TargetFailure.NO_FOLDER)
-            val part = partDisplayName(download.fileName)
-            if (fresh) {
-                folder.findFile(download.fileName)?.delete()
-                folder.findFile(part)?.delete()
+    /**
+     * The folder this download writes into, validated under the current tree by document
+     * id. A folder recorded under a tree we no longer hold is ignored and resolved again.
+     */
+    fun folderFor(context: Context, download: DownloadStore.Download): String? {
+        val stored = download.folderUri
+        if (stored != null && stored.startsWith("content://")) {
+            val tree = validTree(context)
+            val treeId = tree?.let {
+                runCatching { DocumentsContract.getTreeDocumentId(it.uri) }.getOrNull()
             }
-            // Three tries, cheapest first: the plain name, then a disambiguated one,
-            // then a short generated one that no provider can object to. Every one of
-            // them is created under a part name.
-            val names = listOf(
-                "$baseName.part",
-                "$baseName (2).part".take(120),
-                shortTargetName(download, extension).substringBeforeLast('.').take(120) + ".part",
-            )
-            for (name in names) {
-                val created = runCatching { folder.createFile(mime, name) }
-                    .onFailure { Log.w("DownloadStore", "createFile($name) refused in $folderUri", it) }
-                    .getOrNull()
-                if (created != null) {
-                    return TargetFile(
-                        uri = created.uri.toString(),
-                        partName = created.name ?: part,
-                    )
+            val docId = runCatching {
+                DocumentsContract.getDocumentId(Uri.parse(stored))
+            }.getOrNull()
+            if (tree != null && treeId != null && docId != null && treeHolds(treeId, docId)) {
+                val docUri = runCatching {
+                    DocumentsContract.buildDocumentUriUsingTree(tree.uri, docId)
+                }.getOrNull()
+                if (docUri != null &&
+                    DocumentFile.fromSingleUri(context, docUri)?.exists() == true
+                ) {
+                    return docUri.toString()
                 }
             }
-            return TargetFile(failure = TargetFailure.CREATE_REFUSED)
+        } else if (stored != null && folderExists(context, stored)) {
+            return stored
         }
+        return resolveFolder(context, download)
+    }
 
-        val folder = File(Uri.parse(folderUri).path ?: return TargetFile(failure = TargetFailure.NO_FOLDER))
-        if (!folder.exists() && !folder.mkdirs()) return TargetFile(failure = TargetFailure.NO_FOLDER)
-        if (!folder.canWrite()) return TargetFile(failure = TargetFailure.NO_FOLDER)
-        val part = partDisplayName(download.fileName)
-        if (fresh) {
-            File(folder, download.fileName).delete()
-            File(folder, part).delete()
+    /**
+     * Creates the finished file in his folder under its real name and mime. Null when the
+     * provider refuses it.
+     */
+    fun createFinalDocument(
+        context: Context,
+        folderUri: String,
+        fileName: String,
+        mime: String,
+    ): String? {
+        if (folderUri.startsWith("content://")) {
+            val tree = validTree(context) ?: return null
+            val docId = runCatching {
+                DocumentsContract.getDocumentId(Uri.parse(folderUri))
+            }.getOrNull() ?: return null
+            val parent = runCatching {
+                DocumentsContract.buildDocumentUriUsingTree(tree.uri, docId)
+            }.getOrNull() ?: return null
+            return runCatching {
+                DocumentsContract.createDocument(
+                    context.contentResolver,
+                    parent,
+                    mime,
+                    fileName,
+                )
+            }.onFailure {
+                Log.w("DownloadStore", "createDocument($fileName) refused in $folderUri", it)
+            }.getOrNull()?.toString()
         }
-        return TargetFile(Uri.fromFile(File(folder, part)).toString(), partName = part)
+        val dir = File(Uri.parse(folderUri).path ?: return null)
+        if (!dir.exists() && !dir.mkdirs()) return null
+        val file = File(dir, fileName)
+        if (file.exists() && !file.delete()) return null
+        return Uri.fromFile(file).toString()
     }
 
     /**

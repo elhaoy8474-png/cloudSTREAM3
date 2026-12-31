@@ -92,4 +92,32 @@ class StagePlannerTest {
         ) { error("must not fall back to the folder when there is room") }
         assertTrue(staged is StagedTarget)
     }
+
+    @Test
+    fun aStagedOnlyTransferResumesFromThePartFile() {
+        // What every path uses now: no partial file in his folder, so the part file is
+        // the only truth.
+        val fresh = StagePlanner.staged(stagedLength = 0, recordedBytes = 5_000)
+        assertTrue(fresh.staged)
+        assertEquals(0, fresh.startOffset)
+        assertEquals(0, fresh.truncateTo)
+
+        val exact = StagePlanner.staged(stagedLength = 4_000, recordedBytes = 4_000)
+        assertEquals(4_000, exact.startOffset)
+        assertEquals(0, exact.truncateTo)
+    }
+
+    @Test
+    fun aStagedTailPastTheConfirmedByteIsCutBack() {
+        val torn = StagePlanner.staged(stagedLength = 5_000, recordedBytes = 4_000)
+        assertEquals(4_000, torn.startOffset)
+        assertEquals(4_000, torn.truncateTo)
+    }
+
+    @Test
+    fun aStagedSavedBytePastTheEndOfTheFileIsIgnored() {
+        val short = StagePlanner.staged(stagedLength = 3_000, recordedBytes = 9_000)
+        assertEquals(3_000, short.startOffset)
+        assertEquals(0, short.truncateTo)
+    }
 }
